@@ -1,0 +1,78 @@
+module tests
+
+// What the tests share: upstream servers started on ephemeral ports, each answering with its name and
+// what it was asked; a proxy app serving a `ReverseProxy` under `/api`; and a port nothing listens on.
+import avin.net.TcpServer
+import avin.net.http
+import avin.net.http.{Handler, Response, ServerRequest}
+import avin.threads.{Atomic, Channel, sleep}
+import avin.time.millis
+import dev.turbineserver.proxy.ReverseProxy
+import dev.turbineserver.turbine.{router, RouteTable}
+
+// An upstream's switches: whether its health check passes, and a gate its `/gated` stream waits at.
+class Switches(): Sendable
+  val healthy = Atomic(true)
+  val gate = Channel[unit](1)
+
+// The handler of the upstream `name`: `/headers` answers the request's headers, a line each;
+// `/health` `200` or `503` by `switches`; `/slow` answers after a second; `/redirect` a `302`;
+// `/empty` a `204`; `/hop` a response with hop-by-hop headers; `/gated` streams `first`, waits at the
+// gate, then streams `second`; `/sized` streams ten bytes of a body said to be twenty; `/broken` a
+// chunked body that breaks off after `partial`; and every other
+// path `name METHOD target`, then the body on a line of its own.
+upstream(name: string, switches: Switches) -> Handler = r -> r.path match
+  "/headers" -> Response.text(200, r.headers.map(h -> s"${h.0.toLower}: ${h.1}").mkString("\n"))
+  "/health" -> Response.text(if switches.healthy.load() then 200 else 503, name)
+  "/slow" ->
+    sleep(millis(1000))
+    Response.text(200, "late")
+  "/redirect" -> Response.empty(302).withHeader("Location", "/elsewhere")
+  "/empty" -> Response.empty(204)
+  "/hop" -> Response.text(200, "hop")
+    .withHeader("Proxy-Authenticate", "Basic")
+    .withHeader("Keep-Alive", "timeout=5")
+    .withHeader("X-Kept", "kept")
+  "/gated" ->
+    val gate = switches.gate
+    Response.stream(
+      200,
+      "text/plain",
+      w ->
+        _ = w.write("first\n")
+        _ = gate.receive(millis(5000))
+        _ = w.write("second\n")
+    )
+  "/sized" -> Response.stream(200, "text/plain", 20, w -> _ = w.write("0123456789"))
+  "/broken" -> Response.stream(
+    200,
+    "text/plain",
+    w ->
+      _ = w.write("partial")
+      fail("the stream breaks off")
+  )
+  _ -> Response.text(200, s"$name ${r.method} ${r.target}\n${r.text}")
+
+// A running upstream named `name`, and its base URL.
+class Upstream(val name: string, val switches: Switches = Switches())
+  val server: TcpServer = http.serve("127.0.0.1", 0, upstream(name, switches)).ok.get
+  val url: string = s"http://127.0.0.1:${server.port()}"
+
+  stop() = server.shutdown()
+
+// A base URL nothing listens on: a server started and stopped, its port freed.
+closedUrl() -> string
+  val s = http.serve("127.0.0.1", 0, _ -> Response.text(200, "")).ok.get
+  val url = s"http://127.0.0.1:${s.port()}"
+  s.shutdown()
+  url
+
+// The table of an app serving `proxy` under `/api`.
+apiTable(proxy: ReverseProxy) -> RouteTable = router().mount("/api", proxy.routes).compile().ok.get
+
+// The table served, and its base URL.
+class Front(table: RouteTable)
+  val server: TcpServer = table.serve("127.0.0.1", 0).ok.get
+  val url: string = s"http://127.0.0.1:${server.port()}"
+
+  stop() = server.shutdown()

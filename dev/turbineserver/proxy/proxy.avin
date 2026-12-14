@@ -1,0 +1,362 @@
+module dev.turbineserver.proxy
+
+// Reverse proxying for turbine: a handler forwarding each request it is given to one of several
+// upstream HTTP servers and answering with what the upstream answers, its body streamed through as it
+// arrives. The upstreams take turns; one that cannot be reached is passed over for a while, and where
+// health checks are asked for, one failing its check is passed over until it passes again.
+
+import avin.io.{ConnectionRefused, IoError, TimedOut}
+import avin.net.Url
+import avin.net.http.{Client, Handler, HttpError, Io, Request, Response, ServerRequest, StreamedBody, StreamedResponse}
+import avin.threads.{Atomic, Channel, spawn}
+import avin.time.{Duration, monotonic, seconds}
+import dev.turbineserver.turbine.{errorResponse, router, Router, Service, StatusError}
+
+// An active health check: every `interval`, a `GET` of `path` on each upstream, answered within
+// `timeout`. An upstream answering `2xx` or `3xx` is healthy; one answering anything else, or not
+// answering in time, is passed over until a later check finds it healthy again.
+data HealthCheck(path: string, interval: Duration, timeout: Duration = seconds(2))
+
+// A reverse proxy forwarding to `upstreams`, each the URL of a server, `http://10.0.0.5:8080` or
+// `https://api.internal`, with a path where the upstream serves under one (`http://h:8080/app`).
+//
+// A request is sent to the next upstream in turn that is not being passed over: its method, its path
+// with `stripPrefix` taken off the front where it begins with it (`/api/users` with the prefix `/api`
+// is `/users`, and `/api` itself is `/`) and after the upstream's own path, its query as written, its
+// headers and its body. The hop-by-hop headers (`Connection` and those it names, `Keep-Alive`,
+// `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`,
+// `Transfer-Encoding` and `Upgrade`) are not forwarded, either way. The upstream is told who asked
+// with `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and `Forwarded`: where turbine's
+// `trustedProxies` learned the request came through trusted proxies, the chains they sent are kept and
+// the peer is added to them, and otherwise any the client sent are replaced, so a client cannot claim
+// an address. The protocol is the one a trusted proxy reported, else `scheme`. The `Host` sent is the
+// upstream's own unless `preserveHost` asks for the client's.
+//
+// The request's body is read whole, within `maxBodyBytes`, before it is sent; a body over that is
+// answered `413`. The response's head is answered as the upstream sent it, its body passed on as it
+// arrives, so a stream of server-sent events flows through, and redirects are passed on rather than
+// followed. A body ending early, where the upstream gave its length, ends the connection to the client
+// early too.
+//
+// An upstream refusing the connection is passed over for `cooldown`, and the request is sent to the
+// next one in turn; once every one has refused, or where none is left to try, it is answered `502`.
+// An upstream that does not answer within `timeout` of each read or write (`connectTimeout` for the
+// connection) is answered `504`, and one failing otherwise `502`, and each is passed over for
+// `cooldown`. These are `StatusError`s, rendered by the `errorFormat` in scope as every error of the
+// application is. A request to upgrade to a WebSocket is answered `501`.
+//
+// With `healthCheck`, the proxy is a `Service`: given to turbine's lifecycle, it checks every upstream
+// once as it starts and then every interval until it stops. Without one, its start and stop do nothing.
+//
+// No upstream, one that is not an `http` or `https` URL with a host, a `stripPrefix` other than `""`
+// or a path beginning with `/` and not ending with one, or a negative limit traps.
+class ReverseProxy(
+    val upstreams: Vector[string],
+    val stripPrefix: string = "",
+    val timeout: Duration = seconds(30),
+    val connectTimeout: Duration = seconds(5),
+    val cooldown: Duration = seconds(10),
+    val healthCheck: Option[HealthCheck] = None,
+    val maxBodyBytes: long = 104857600,
+    val preserveHost: bool = false,
+    val scheme: string = "http"
+): Service
+  if upstreams.isEmpty then fail("a reverse proxy with no upstream: it has at least one")
+  if !stripPrefix.isEmpty && (!stripPrefix.startsWith("/") || stripPrefix.endsWith("/"))
+    fail(s"a prefix to strip of `$stripPrefix`: it begins with `/` and does not end with one")
+  if timeout.isNegative || connectTimeout.isNegative || cooldown.isNegative || maxBodyBytes < 0
+    fail("a reverse proxy's limits are at least zero")
+  private val targets: Vector[Upstream] = upstreams.map(upstreamOf)
+  private val turn = Atomic(0)
+  private val client = Client(maxRedirects = 0)
+  private val stopping = Channel[unit](1)
+  private val stopped = Channel[unit](1)
+
+  // The handler forwarding each request to an upstream.
+  handler -> Handler = request -> forward(request)
+
+  // A router forwarding every path under where it is mounted, `/` included, for each of `GET`,
+  // `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, its bodies streamed to the handler so the
+  // proxy's `maxBodyBytes` limits them rather than the server's: mounted with `mount("/api",
+  // proxy.routes)` beside a `stripPrefix` of `/api`, it hands `/api/users` to the upstream as `/users`.
+  routes -> Router
+    val h = handler
+    var r = router()
+    for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+      r = r.streaming(method, "/*path", h)
+    r
+
+  // The upstreams not being passed over now, as given.
+  available -> Vector[string]
+    val now = monotonic().micros
+    targets.filter(u -> u.availableAt(now)).map(u -> u.text)
+
+  override name -> string = "reverse proxy"
+
+  // Checks every upstream once and starts checking them every interval, where a health check is
+  // asked for.
+  override start() -> Result[unit, string]
+    healthCheck match
+      Some(check) ->
+        checkAll(check)
+        val all = targets
+        val c = client
+        val asked = stopping
+        val done = stopped
+        _ = spawn(() ->
+          while !asked.isClosed()
+            _ = asked.receive(check.interval)
+            if !asked.isClosed() then checkUpstreams(c, all, check)
+          done.close())
+      None -> ()
+    Ok(())
+
+  // Stops the health checks, waiting for one under way to finish, and closes the connections kept.
+  override stop() -> Result[unit, string]
+    if healthCheck.isDefined && !stopping.isClosed()
+      stopping.close()
+      _ = stopped.receive()
+    client.close()
+    Ok(())
+
+  // Checks every upstream now, as the health check running every interval does.
+  checkAll(check: HealthCheck) = checkUpstreams(client, targets, check)
+
+  // The response to `request`, from an upstream or the error saying why there is none.
+  forward(request: ServerRequest) -> Response
+    if isWebSocket(request)
+      return errorResponse(request, StatusError(501, "WebSocket upgrades are not forwarded"))
+    val body = readBody(request, maxBodyBytes) match
+      Ok(bytes) -> bytes
+      Err(error) -> return errorResponse(request, error)
+    val (path, query) = pathAndQuery(request.target)
+    val headers = forwardedHeaders(request, preserveHost, scheme)
+    val tried = Buffer[Upstream]()
+    var last = StatusError(502, "no upstream is available")
+    while true
+      val up = pick(tried.toVector) match
+        Some(u) -> u
+        None -> return errorResponse(request, last)
+      tried.addOne(up)
+      val url = up.base + joinedPath(up.path, stripped(path, stripPrefix)) + query.map(q -> "?" + q).getOrElse("")
+      exchange(Outgoing(request.method, url, headers, body), request.method == "HEAD") match
+        Ok(response) -> return response
+        Err(e) ->
+          up.failedUntil.store(monotonic().micros + cooldown.micros)
+          if !refused(e) then return errorResponse(request, statusOf(e))
+          last = StatusError(502, "every upstream refused the connection")
+    fail("unreachable")
+
+  // The next upstream in turn that is not being passed over and is not one of `tried`.
+  private pick(tried: Vector[Upstream]) -> Option[Upstream]
+    val now = monotonic().micros
+    val n = targets.length
+    val first = (turn.add(1) % n + n) % n
+    for i in 0 ..< n
+      val u = targets((first + i) % n)
+      if u.availableAt(now) && !tried.exists(t -> t === u) then return Some(u)
+    None
+
+  // Sends `outgoing` on a thread of its own and answers the response once its head has arrived, its
+  // body passed on as that thread reads it; or the error that came before the head.
+  private exchange(outgoing: Outgoing, head: bool) -> Result[Response, HttpError]
+    val heads = Channel[Result[Head, HttpError]](1)
+    val chunks = Channel[Vector[byte]](4)
+    val cancelled = Atomic(false)
+    val c = client
+    val wait = timeout
+    val connecting = connectTimeout
+    _ = spawn(() ->
+      val answered = Atomic(false)
+      val request = Request(
+        outgoing.method,
+        outgoing.url,
+        outgoing.headers,
+        outgoing.body.toArray(),
+        connectTimeout = connecting
+      )
+        .withTimeout(wait)
+        .withoutDecoding()
+      val outcome = c.stream(request, r -> relay(r, heads, chunks, cancelled, answered, wait))
+      if outcome is Err(e) && !answered.load()
+        heads.send(Err(e))
+        chunks.close())
+    val h = heads.receive().getOrElse(Err(Io(IoError(ConnectionRefused, "connect to", "the upstream"))))?
+    if head || h.status == 204 || h.status == 304 || h.status < 200
+      cancelled.store(true)
+      return Ok(Response(h.status, h.reason, h.headers, Array.empty[byte]()))
+    val kept = h.headers.filter(p -> !p.0.equalsIgnoreCase("Content-Length"))
+    Ok(
+      Response(
+        h.status,
+        h.reason,
+        kept,
+        Array.empty[byte](),
+        Some(StreamedBody(h.length, w -> pump(w, chunks, cancelled)))
+      )
+    )
+
+// An upstream: its URL's scheme and authority, its path (`""` for none), its URL as given, and when
+// it may next be tried. One that failed is passed over until `failedUntil`, and one that failed its
+// health check until it passes one.
+private class Upstream(val text: string, val base: string, val path: string): Sendable
+  val failedUntil = Atomic(long(0))
+  val checkedDown = Atomic(false)
+
+  availableAt(now: long) -> bool = !checkedDown.load() && now >= failedUntil.load()
+
+// The upstream `text` names, trapping where it is not an `http` or `https` URL with a host.
+private upstreamOf(text: string) -> Upstream
+  val u = Url.parse(text) match
+    Ok(u) -> u
+    Err(e) -> fail(s"the upstream `$text` is not a URL: ${e.message}")
+  if u.scheme != "http" && u.scheme != "https" then fail(s"the upstream `$text` is not an `http` or `https` URL")
+  val host = u.host.getOrElse("")
+  if host.isEmpty then fail(s"the upstream `$text` names no host")
+  if u.query.isDefined || u.fragment.isDefined then fail(s"the upstream `$text` has a query or a fragment")
+  val authority = if host.contains(":") then s"[$host]" else host
+  val base = s"${u.scheme}://$authority${u.port.map(p -> s":$p").getOrElse("")}"
+  val path = if u.path.endsWith("/") then u.path.slice(0, u.path.byteLength - 1) else u.path
+  Upstream(text, base, path)
+
+// A request to send to an upstream: its method, URL, headers and body.
+private data Outgoing(method: string, url: string, headers: Vector[(string, string)], body: Vector[byte])
+
+// A response's head as the upstream sent it, its hop-by-hop headers taken out, and its body's length
+// where the upstream gave one.
+private data Head(status: int, reason: string, headers: Vector[(string, string)], length: Option[long])
+
+// Hands the head of `r` over through `heads`, then its body, a piece at a time, through `chunks`,
+// until it ends, fails, or the client has gone (`cancelled`) or takes no piece within `wait`; closes
+// `chunks` once it is done.
+private relay(
+    r: StreamedResponse,
+    heads: Channel[Result[Head, HttpError]],
+    chunks: Channel[Vector[byte]],
+    cancelled: Atomic[bool],
+    answered: Atomic[bool],
+    wait: Duration
+)
+  val chunked = r.header("Transfer-Encoding").exists(t -> t.toLower.contains("chunked"))
+  val length = if chunked then None else r.header("Content-Length").flatMap(v -> v.trim.toLongOption())
+  heads.send(Ok(Head(r.status, r.reason, withoutHopByHop(r.headers), length)))
+  answered.store(true)
+  while !cancelled.load()
+    r.body.read(65536) match
+      Ok(piece) ->
+        if piece.length == 0 then break
+        if !chunks.send(piece.toVector, wait) then break
+      Err(_) -> break
+  chunks.close()
+
+// Writes each piece of `chunks` to the client until it has gone, and receives the rest without writing
+// them, so the thread reading the upstream is never left waiting.
+private pump(w: avin.net.http.BodyWriter, chunks: Channel[Vector[byte]], cancelled: Atomic[bool])
+  for piece in chunks
+    if !cancelled.load() && w.write(piece.toArray()).isErr then cancelled.store(true)
+
+// Checks each of `all` with `check` through `c`.
+private checkUpstreams(c: Client, all: Vector[Upstream], check: HealthCheck)
+  for u in all
+    val request = Request("GET", u.base + joinedPath(u.path, check.path), connectTimeout = check.timeout)
+      .withTimeout(check.timeout)
+      .withTotalTimeout(check.timeout)
+    val healthy = c.send(request) match
+      Ok(r) -> 200 <= r.status < 400
+      Err(_) -> false
+    u.checkedDown.store(!healthy)
+    if healthy then u.failedUntil.store(0)
+
+// The request's body, read whole within `limit`: a body over it is `413`, and one that cannot be read
+// `400`.
+private readBody(request: ServerRequest, limit: long) -> Result[Vector[byte], StatusError]
+  val declared = request.header("Content-Length").flatMap(v -> v.trim.toLongOption())
+  if declared is Some(n) && n > limit then return Err(StatusError(413))
+  val reader = request.bodyReader(limit +| 1)
+  val all = Buffer[byte]()
+  while true
+    val piece = reader.read(65536) match
+      Ok(p) -> p
+      Err(_) -> return Err(
+        if long(all.length) > limit then StatusError(413) else StatusError(400, "the request body could not be read")
+      )
+    if piece.length == 0 then break
+    all.addAll(piece)
+    if long(all.length) > limit then return Err(StatusError(413))
+  Ok(all.toVector)
+
+// Whether `request` asks to upgrade to a WebSocket.
+private isWebSocket(request: ServerRequest) -> bool =
+  request.header("Upgrade").exists(u -> u.split(",").exists(w -> w.trim.equalsIgnoreCase("websocket")))
+
+// Whether `e` is a refused connection, so nothing reached the upstream.
+private refused(e: HttpError) -> bool = e is Io(IoError(ConnectionRefused, _, _))
+
+// The status a failed exchange is answered with: `504` where the upstream did not answer in time,
+// `502` otherwise.
+private statusOf(e: HttpError) -> StatusError = e match
+  Io(IoError(TimedOut, _, _)) -> StatusError(504, "the upstream did not answer in time")
+  _ -> StatusError(502, "the upstream could not be reached")
+
+// The hop-by-hop headers, which describe one connection and are not forwarded.
+private val hopByHop = [
+  "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer",
+  "transfer-encoding", "upgrade"
+]
+
+// `headers` without the hop-by-hop ones, those `Connection` names among them.
+private withoutHopByHop(headers: Vector[(string, string)]) -> Vector[(string, string)]
+  val named = headers.filter(h -> h.0.equalsIgnoreCase("Connection")).flatMap(
+    h -> h.1.split(",").map(w -> w.trim.toLower)
+  )
+  headers.filter(h -> !hopByHop.contains(h.0.toLower) && !named.contains(h.0.toLower))
+
+// The headers forwarded with `request`: its own without the hop-by-hop ones, its `Content-Length`,
+// `Expect`, its `Host` unless `keepHost`, and the forwarding headers, and the forwarding headers this
+// proxy sends.
+private forwardedHeaders(request: ServerRequest, keepHost: bool, scheme: string) -> Vector[(string, string)]
+  val trusted = request.forwarding
+  val peer = trusted.map(f -> f.peer).orElse(request.remote).getOrElse("unknown")
+  val proto = request.scheme.getOrElse(scheme)
+  val host = request.host
+  val dropped = [
+    "content-length", "expect", "host", "forwarded", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"
+  ]
+  val kept = withoutHopByHop(request.headers).filter(h ->
+    !dropped.contains(h.0.toLower) || keepHost && h.0.equalsIgnoreCase("Host"))
+  val priorFor = if trusted.isDefined then request.header("X-Forwarded-For") else None
+  val priorForwarded = if trusted.isDefined then request.header("Forwarded") else None
+  val node = if peer.contains(":") then s"\"[$peer]\"" else peer
+  val element = s"for=$node;proto=$proto" + host.map(h -> s";host=\"$h\"").getOrElse("")
+  val out = Buffer[(string, string)]()
+  out.addAll(kept)
+  out.addOne(("X-Forwarded-For", priorFor.map(p -> s"$p, $peer").getOrElse(peer)))
+  out.addOne(("X-Forwarded-Proto", proto))
+  host match
+    Some(h) -> out.addOne(("X-Forwarded-Host", h))
+    None -> ()
+  out.addOne(("Forwarded", priorForwarded.map(p -> s"$p, $element").getOrElse(element)))
+  out.toVector
+
+// The raw path and query of a request target, the path of an absolute one included.
+private pathAndQuery(target: string) -> (string, Option[string])
+  val absolute = target.startsWith("http://") || target.startsWith("https://")
+  val local = if !absolute then target else
+    val after = target.slice(target.indexOf("://") + 3, target.byteLength)
+    val at = after.indexWhere(c -> c == '/' || c == '?')
+    if at < 0 then "/" else if after.slice(at, at + 1) == "?" then "/" + after.slice(
+      at,
+      after.byteLength
+    ) else after.slice(at, after.byteLength)
+  val q = local.indexOf('?')
+  if q < 0 then (local, None) else (local.slice(0, q), Some(local.slice(q + 1, local.byteLength)))
+
+// `path` with `prefix` taken off the front where it begins with it as whole segments.
+private stripped(path: string, prefix: string) -> string =
+  if prefix.isEmpty then path
+  else if path == prefix then "/"
+  else if path.startsWith(prefix + "/") then path.slice(prefix.byteLength, path.byteLength)
+  else path
+
+// `path` under an upstream's own path `base`.
+private joinedPath(base: string, path: string) -> string = if base.isEmpty then path else base + path

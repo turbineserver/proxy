@@ -1,0 +1,300 @@
+module tests
+
+// The proxy between real servers: what it forwards and what it leaves out, the forwarding headers with
+// and without a trusted proxy before it, the upstreams taking turns, one refusing passed over and the
+// next tried, the `502` and `504` in the application's error format, a body streamed through as it
+// comes, redirects passed on, `HEAD` and `204`, the body limit, WebSocket upgrades refused, health
+// checks, and the settings that trap.
+import avin.net.http
+import avin.net.http.{Client, Request, Response}
+import avin.threads.sleep
+import avin.time.{millis, seconds}
+import dev.turbineserver.proxy.{HealthCheck, ReverseProxy}
+import dev.turbineserver.turbine.{errorFormat, mount, router, Router, trustedProxies}
+import dev.turbineserver.turbine.testing.TestClient
+
+// The first word of what `url` answers: the name of the upstream that answered.
+answeredBy(url: string) -> string = http.get(url).ok.get.text.split(" ")(0)
+
+// The lines of what the upstream behind `front` received as headers for a request with `headers`.
+headersSeen(front: Front, headers: Vector[(string, string)]) -> Vector[string] =
+  http.send(Request("GET", front.url + "/api/headers", headers)).ok.get.text.split("\n")
+
+// An app serving `proxy` under `/api`, its errors rendered as `tagged <status> <detail>`.
+taggedApp(proxy: ReverseProxy) -> Router = router
+  errorFormat((e, _) -> Response.text(e.status, s"tagged ${e.status} ${e.detail}"))
+  mount("/api", proxy.routes)
+
+@test("method, path, query and body forwarded, the mount's prefix stripped and `/api` itself `/`")
+forwardsRequests()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  assertEq(http.get(front.url + "/api/users/7?x=1&y=%20z").ok.get.text, "a GET /users/7?x=1&y=%20z\n")
+  assertEq(http.post(front.url + "/api/items", "payload", "text/plain").ok.get.text, "a POST /items\npayload")
+  assertEq(http.put(front.url + "/api/items/1", "new", "text/plain").ok.get.text, "a PUT /items/1\nnew")
+  assertEq(http.patch(front.url + "/api/items/1", "part", "text/plain").ok.get.text, "a PATCH /items/1\npart")
+  assertEq(http.delete(front.url + "/api").ok.get.text, "a DELETE /\n")
+  assertEq(http.send(Request("OPTIONS", front.url + "/api/x")).ok.get.text, "a OPTIONS /x\n")
+
+@test("an upstream's own path goes before the request's, and without a prefix to strip the path is whole")
+upstreamPath()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url + "/base/"])))
+  defer front.stop()
+  assertEq(http.get(front.url + "/api/x?q").ok.get.text, "a GET /base/api/x?q\n")
+
+@test("hop-by-hop headers are not forwarded, the others are, and the forwarding headers name the peer")
+requestHeaders()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  val host = front.url.slice(7, front.url.byteLength)
+  val seen = headersSeen(
+    front,
+    [
+      ("Connection", "X-Secret"),
+      ("X-Secret", "1"),
+      ("Keep-Alive", "timeout=1"),
+      ("TE", "trailers"),
+      ("Proxy-Authorization", "Basic eDp5"),
+      ("X-Custom", "yes")
+    ]
+  )
+  assert(seen.contains("x-custom: yes"))
+  assert(seen.contains(s"host: ${a.url.slice(7, a.url.byteLength)}"))
+  assert(seen.contains("x-forwarded-for: 127.0.0.1"))
+  assert(seen.contains("x-forwarded-proto: http"))
+  assert(seen.contains(s"x-forwarded-host: $host"))
+  assert(seen.contains(s"forwarded: for=127.0.0.1;proto=http;host=\"$host\""))
+  for name in ["x-secret", "keep-alive", "te", "proxy-authorization"]
+    assert(!seen.exists(l -> l.startsWith(name + ":")), s"`$name` was forwarded")
+
+@test("forwarding headers a client sends without a trusted proxy before the app are replaced")
+spoofedHeaders()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  val seen = headersSeen(
+    front,
+    [
+      ("X-Forwarded-For", "6.6.6.6"),
+      ("Forwarded", "for=6.6.6.6"),
+      ("X-Forwarded-Proto", "https"),
+      ("X-Forwarded-Host", "evil")
+    ]
+  )
+  assert(seen.contains("x-forwarded-for: 127.0.0.1"))
+  assert(seen.contains("x-forwarded-proto: http"))
+  assert(!seen.exists(l -> l.contains("6.6.6.6") || l.contains("evil")))
+
+@test("behind a trusted proxy the chains it sent are kept, the peer added, its protocol and host passed on")
+trustedChains()
+  val a = Upstream("a")
+  defer a.stop()
+  val proxy = ReverseProxy([a.url], stripPrefix = "/api")
+  val front = Front(router().use(trustedProxies(["127.0.0.1"])).mount("/api", proxy.routes).compile().ok.get)
+  defer front.stop()
+  val seen = headersSeen(
+    front,
+    [("X-Forwarded-For", "1.2.3.4"), ("X-Forwarded-Proto", "https"), ("X-Forwarded-Host", "shop.example")]
+  )
+  assert(seen.contains("x-forwarded-for: 1.2.3.4, 127.0.0.1"))
+  assert(seen.contains("x-forwarded-proto: https"))
+  assert(seen.contains("x-forwarded-host: shop.example"))
+  assert(seen.contains("forwarded: for=127.0.0.1;proto=https;host=\"shop.example\""))
+
+@test("`preserveHost` sends the client's `Host` rather than the upstream's")
+preservedHost()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api", preserveHost = true)))
+  defer front.stop()
+  assert(headersSeen(front, []).contains(s"host: ${front.url.slice(7, front.url.byteLength)}"))
+
+@test("hop-by-hop headers of the response are not passed on, the others are")
+responseHeaders()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  val r = http.get(front.url + "/api/hop").ok.get
+  val shown = s"${r.text} ${r.header("X-Kept")} ${r.header("Proxy-Authenticate")} ${r.header("Keep-Alive")}"
+  assertEq(shown, "hop Some(kept) None None")
+
+@test("the upstreams take turns")
+roundRobin()
+  val a = Upstream("a")
+  defer a.stop()
+  val b = Upstream("b")
+  defer b.stop()
+  val front = Front(apiTable(ReverseProxy([a.url, b.url])))
+  defer front.stop()
+  val names = Vector.tabulate(4, _ -> answeredBy(front.url + "/api/x"))
+  val other = if names(0) == "a" then "b" else "a"
+  assertEq(names, [names(0), other, names(0), other])
+
+@test("an upstream refusing the connection is passed over, the request answered by the next")
+refusedPassedOver()
+  val a = Upstream("a")
+  defer a.stop()
+  val dead = closedUrl()
+  val proxy = ReverseProxy([dead, a.url], cooldown = seconds(60))
+  val front = Front(apiTable(proxy))
+  defer front.stop()
+  assertEq(Vector.tabulate(4, _ -> answeredBy(front.url + "/api/x")), ["a", "a", "a", "a"])
+  assertEq(proxy.available, [a.url])
+
+@test("every upstream refusing is `502` in the app's error format, and one is tried again after its cooldown")
+allRefused()
+  val dead = closedUrl()
+  val proxy = ReverseProxy([dead], cooldown = millis(200))
+  val client = TestClient.served(taggedApp(proxy).compile().ok.get)
+  defer client.close()
+  val r = client.get("/api/x")
+  assertEq(s"${r.status} ${r.text}", "502 tagged 502 every upstream refused the connection")
+  assertEq(proxy.available, Vector.empty[string]())
+  assertEq(client.get("/api/x").text, "tagged 502 no upstream is available")
+  sleep(millis(300))
+  assertEq(proxy.available, [dead])
+
+@test("an upstream not answering in time is `504` in the app's error format, and passed over")
+timedOut()
+  val a = Upstream("a")
+  defer a.stop()
+  val proxy = ReverseProxy([a.url], stripPrefix = "/api", timeout = millis(200), cooldown = seconds(60))
+  val client = TestClient.served(taggedApp(proxy).compile().ok.get)
+  defer client.close()
+  val r = client.get("/api/slow")
+  assertEq(s"${r.status} ${r.text}", "504 tagged 504 the upstream did not answer in time")
+  assertEq(proxy.available, Vector.empty[string]())
+
+@test("a response's body is passed on as it arrives")
+streamedResponse()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  val gate = a.switches.gate
+  val got = Client().stream(
+    Request("GET", front.url + "/api/gated"),
+    r ->
+      val first = string.fromUtf8Lossy(r.body.read(64).ok.get)
+      gate.send(())
+      first + "|" + string.fromUtf8Lossy(r.body.readAll().ok.get)
+  )
+  assertEq(got.ok.get, "first\n|second\n")
+
+@test("a body ending before the length the upstream gave ends the response early")
+sizedBodyCut()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  assert(http.get(front.url + "/api/sized").isErr)
+
+// TODO: un-ignore when avin's `BodyWriter` can end a chunked body as broken, so a client sees an
+// upstream's chunked body that broke off as broken rather than as complete.
+@test(ignore: "a streamed body cannot yet be ended as broken")
+chunkedBodyCut()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  assert(http.get(front.url + "/api/broken").isErr)
+
+@test("a redirect is passed on, not followed")
+redirectPassedOn()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  val r = Client(maxRedirects = 0).send(Request("GET", front.url + "/api/redirect")).ok.get
+  assertEq(s"${r.status} ${r.header("Location")}", "302 Some(/elsewhere)")
+
+@test("`HEAD` and `204` are answered without a body")
+noBody()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  val head = http.head(front.url + "/api/x").ok.get
+  assertEq(s"${head.status} ${head.body.length}", "200 0")
+  val empty = http.get(front.url + "/api/empty").ok.get
+  assertEq(s"${empty.status} ${empty.body.length}", "204 0")
+
+@test("a body within `maxBodyBytes` is forwarded and one over it is `413`")
+bodyLimit()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api", maxBodyBytes = 4)))
+  defer front.stop()
+  assertEq(http.post(front.url + "/api/x", "four", "text/plain").ok.get.text, "a POST /x\nfour")
+  assertEq(http.post(front.url + "/api/x", "fives", "text/plain").ok.get.status, 413)
+
+@test("a request to upgrade to a WebSocket is `501`")
+webSocketRefused()
+  val a = Upstream("a")
+  defer a.stop()
+  val client = TestClient.served(apiTable(ReverseProxy([a.url])))
+  defer client.close()
+  val r = client.request("GET", "/api/socket").header("Upgrade", "websocket").header("Connection", "Upgrade").send()
+  assertEq(r.status, 501)
+
+@test("health checks pass over an upstream failing its check until it passes again")
+healthChecks()
+  val a = Upstream("a")
+  val b = Upstream("b")
+  defer b.stop()
+  b.switches.healthy.store(false)
+  val proxy = ReverseProxy([a.url, b.url], healthCheck = Some(HealthCheck("/health", millis(100))))
+  assertEq(proxy.start(), Ok(()))
+  defer _ = proxy.stop()
+  assertEq(proxy.available, [a.url])
+  b.switches.healthy.store(true)
+  sleep(millis(400))
+  assertEq(proxy.available, [a.url, b.url])
+  a.stop()
+  sleep(millis(400))
+  assertEq(proxy.available, [b.url])
+
+@test("a passing health check ends an upstream's cooldown")
+checkEndsCooldown()
+  val a = Upstream("a")
+  defer a.stop()
+  val check = HealthCheck("/health", seconds(60))
+  val proxy = ReverseProxy(
+    [a.url],
+    stripPrefix = "/api",
+    timeout = millis(200),
+    cooldown = seconds(60),
+    healthCheck = Some(check)
+  )
+  val client = TestClient.served(apiTable(proxy))
+  defer client.close()
+  _ = client.get("/api/slow")
+  assertEq(proxy.available, Vector.empty[string]())
+  proxy.checkAll(check)
+  assertEq(proxy.available, [a.url])
+
+@test("without a health check, starting and stopping do nothing but close the connections")
+noHealthCheck()
+  val proxy = ReverseProxy(["http://127.0.0.1:1"])
+  assertEq([proxy.start(), proxy.stop()], [Ok(()), Ok(())])
+  assertEq(proxy.available, ["http://127.0.0.1:1"])
+
+@test(should_trap: "a reverse proxy with no upstream: it has at least one")
+noUpstreamTrap()
+  _ = ReverseProxy(Vector.empty[string]())
+
+@test(should_trap: "the upstream `ftp://h` is not an `http` or `https` URL")
+schemeTrap()
+  _ = ReverseProxy(["ftp://h"])
+
+@test(should_trap: "a prefix to strip of `/api/`: it begins with `/` and does not end with one")
+prefixTrap()
+  _ = ReverseProxy(["http://h"], stripPrefix = "/api/")

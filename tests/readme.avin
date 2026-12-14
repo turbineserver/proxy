@@ -1,0 +1,66 @@
+module tests
+
+// The README's example: the app compiled, its `main` compiled and not run, since it serves on port
+// 8080 until a signal; and the same shape served against real upstreams, `/api` stripped, `/status`
+// answered by the app itself, and the health check run by the lifecycle's start.
+import avin.net.http
+import avin.net.http.Response
+import avin.threads.{Atomic, sleep, spawn}
+import avin.time.{millis, seconds}
+import dev.turbineserver.proxy.{HealthCheck, ReverseProxy}
+import dev.turbineserver.turbine.{get, lifecycle, mount, router, Router}
+
+val readmeApi = ReverseProxy(
+  ["http://10.0.0.5:8080", "http://10.0.0.6:8080"],
+  stripPrefix = "/api",
+  healthCheck = Some(HealthCheck("/health", seconds(5)))
+)
+
+val readmeApp = router
+  get("/status", _ -> Response.text(200, "ok"))
+  mount("/api", readmeApi.routes)
+
+readmeMain()
+  val table = readmeApp.compile().ok.get
+  lifecycle([readmeApi]).serve(table, "0.0.0.0", 8080) match
+    Ok(_) -> ()
+    Err(e) -> eprintln(e.message)
+
+// The README's app over `api`.
+readmeShaped(api: ReverseProxy) -> Router = router
+  get("/status", _ -> Response.text(200, "ok"))
+  mount("/api", api.routes)
+
+@test("the README's app compiles")
+readmeCompiles()
+  assert(readmeApp.compile().isOk)
+
+@test("the README's app served under a lifecycle: `/api` stripped, the upstreams taking turns, `/status` its own")
+readmeServed()
+  val a = Upstream("a")
+  defer a.stop()
+  val b = Upstream("b")
+  defer b.stop()
+  b.switches.healthy.store(false)
+  val api = ReverseProxy([a.url, b.url], stripPrefix = "/api", healthCheck = Some(HealthCheck("/health", seconds(60))))
+  val life = lifecycle([api], signals = [])
+  val table = readmeShaped(api).compile().ok.get
+  val port = Atomic(0)
+  val client = spawn(() ->
+    while !life.isReady() do sleep(millis(5))
+    val base = s"http://127.0.0.1:${port.load()}"
+    val answers = [
+      http.get(base + "/api/users/7?full=1").ok.get.text,
+      http.get(base + "/api").ok.get.text,
+      http.get(base + "/status").ok.get.text
+    ]
+    life.requestStop()
+    answers)
+  val ended = life.run(() ->
+    table.serve("127.0.0.1", 0) match
+      Ok(s) ->
+        port.store(s.port())
+        Ok(s)
+      Err(e) -> Err(e))
+  assertEq(client.join(), ["a GET /users/7?full=1\n", "a GET /\n", "ok"])
+  assert(ended.ok.get.drained)
