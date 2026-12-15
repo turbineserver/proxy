@@ -17,6 +17,10 @@ import dev.turbineserver.turbine.{Middleware, router}
 // How long a test waits for what it expects.
 val patience: Duration = seconds(10)
 
+// What `/large` streams, 32 MiB in all: far more than the proxy and the sockets on the way hold.
+val LargePieces = 512
+val largePiece: string = "0123456789abcdef".repeat(4096)
+
 // Reads `body` to its end, telling `seen` of each piece as it comes, then `<end>`, or `<broken>` where
 // it broke off; answers all of it.
 readTelling(body: BodyReader, seen: Channel[string]) -> string
@@ -37,8 +41,10 @@ readTelling(body: BodyReader, seen: Channel[string]) -> string
 
 // A handler reading bodies as they arrive: `/early` answers `422`, and `/early-empty` `204`, once the
 // first piece has come, the rest unread, streamed so that the server does not read it first; `/hold`
-// reads none of it until `gate` opens, then answers; `/echo` streams each piece back as it comes; and
-// any other path answers how the body was framed and then the body.
+// reads none of it until `gate` opens, then answers; `/echo` streams each piece back as it comes;
+// `/large` streams `LargePieces` times `largePiece`, telling `<sent>` of each once it is written, then
+// `<end>`, or `<broken>` where one could not be; and any other path answers how the body was framed and
+// then the body.
 collecting(seen: Channel[string], gate: Channel[unit]) -> Handler = r ->
   val body = r.bodyReader()
   r.path match
@@ -65,6 +71,16 @@ collecting(seen: Channel[string], gate: Channel[unit]) -> Handler = r ->
             Err(_) ->
               seen.send("<broken>")
               going = false
+    )
+    "/large" -> Response.stream(
+      200,
+      "text/plain",
+      w ->
+        var left = LargePieces
+        while left > 0 && w.write(largePiece).isOk
+          seen.send("<sent>")
+          left -= 1
+        seen.send(if left == 0 then "<end>" else "<broken>")
     )
     _ ->
       val framed = s"${r.header("Content-Length")} ${r.header("Transfer-Encoding")}"
@@ -376,6 +392,47 @@ brokenResponseTold()
     assert(http.get(front.url + "/api/" + name).isErr)
     val reason = reasons.receive(patience).getOrElse("none")
     assert(reason.startsWith("the upstream's response broke off: "), reason)
+
+@test("a client that takes nothing of a response for longer than `timeout` gets it as broken")
+clientNotReading()
+  val up = Collector()
+  defer up.stop()
+  val reasons = Channel[string]()
+  val proxy = ReverseProxy([up.url], stripPrefix = "/api", timeout = millis(200))
+  val front = Front(router().use(failuresTold(reasons)).mount("/api", proxy.routes).compile().ok.get)
+  defer front.stop()
+  // Nothing of the body is read until the proxy has given the upstream's response up.
+  val got = Client(keepAlive = false).stream(
+    Request("GET", front.url + "/api/large"),
+    r ->
+      var told = up.next()
+      while told == "<sent>" do told = up.next()
+      s"${r.status} $told ${r.body.readAll().isErr}"
+  )
+  assertEq(got, Ok("200 <broken> true"))
+  assertEq(reasons.receive(patience), Some("the client took nothing of the response in time"))
+  assertEq(proxy.available, [up.url])
+
+@test("with a `timeout` of zero a client slow to take a response gets all of it")
+slowClientUnlimited()
+  val up = Collector()
+  defer up.stop()
+  val proxy = ReverseProxy([up.url], stripPrefix = "/api", timeout = Duration.Zero)
+  val front = Front(apiTable(proxy))
+  defer front.stop()
+  // Nothing of the body is read until the upstream has been unable to send more for a while.
+  val got = Client(keepAlive = false).stream(
+    Request("GET", front.url + "/api/large"),
+    r ->
+      var told = up.seen.receive(patience)
+      while told == Some("<sent>") do told = up.seen.receive(millis(300))
+      val whole = r.body.readAll().map(all -> string.fromUtf8Lossy(all) == largePiece.repeat(LargePieces))
+      s"${r.status} $told $whole"
+  )
+  assertEq(got, Ok("200 None Ok(true)"))
+  var told = up.next()
+  while told == "<sent>" do told = up.next()
+  assertEq(told, "<end>")
 
 @test("on a route that is not streamed the body the server read is forwarded, within the proxy's limit")
 bufferedRoute()
