@@ -61,8 +61,24 @@ are passed on. The protocol is otherwise `scheme`, `http` unless given.
 The response's status, headers and body are passed on as the upstream sent them, the body as it
 arrives, so a stream of server-sent events flows through. Redirects are passed on, not followed.
 
-The request's body is read whole before it is sent, within `maxBodyBytes` (100 MiB unless given);
-one over it is answered `413`.
+The request's body is passed on as it arrives too, a few pieces of 64 KiB held at most, with its
+`Content-Length` where the client gave one and chunked otherwise. `proxy.routes` takes every body
+unread; a handler on a route of your own does where the route is `streaming`, and otherwise the
+server reads the body whole first. An upstream may answer before the body has ended, and its answer
+is passed on at once.
+
+A body over `maxBodyBytes` (100 MiB unless given) is answered `413`: one whose `Content-Length` says
+so without an upstream being asked, and a chunked one when it passes the limit, where no response has
+begun.
+
+## When a body breaks off
+
+A part is never passed on as the whole, in either direction:
+
+- A request's body that breaks off, its client gone or its limit passed, breaks off the upstream's
+  request. The upstream is not passed over for it.
+- A response's body that breaks off, chunked or of a given length, ends the client's response as
+  broken. The server counts that request as failed and tells its failure observers why.
 
 ## When an upstream fails
 
@@ -70,8 +86,10 @@ one over it is answered `413`.
 |---|---|---|
 | it refuses the connection | the next upstream is tried; `502` once none is left | passed over for `cooldown` |
 | it does not answer within `timeout` (`connectTimeout` to connect) | `504` | passed over for `cooldown` |
-| any other failure | `502` | passed over for `cooldown` |
+| any other failure before it answers | `502` | passed over for `cooldown` |
 | every upstream is being passed over | `502` | |
+
+Only a refused connection sends a request to another upstream, since none of its body has gone then.
 
 Each answer is a turbine `StatusError`, rendered by the `errorFormat` in scope as every error of the
 application is. The defaults are a `timeout` of 30 seconds, a `connectTimeout` of 5 and a `cooldown`
@@ -89,6 +107,3 @@ it. Without a health check its start does nothing and its stop closes the connec
 ## What it does not do
 
 - A request to upgrade to a WebSocket is answered `501`: WebSocket connections are not forwarded.
-- A request's body is read whole before it is forwarded, even on a streaming route.
-- Where an upstream's chunked body breaks off, the client receives what came as a complete body; a
-  body whose length the upstream gave and which ends early ends the client's connection early.

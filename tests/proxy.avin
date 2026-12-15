@@ -197,9 +197,7 @@ sizedBodyCut()
   defer front.stop()
   assert(http.get(front.url + "/api/sized").isErr)
 
-// TODO: un-ignore when avin's `BodyWriter` can end a chunked body as broken, so a client sees an
-// upstream's chunked body that broke off as broken rather than as complete.
-@test(ignore: "a streamed body cannot yet be ended as broken")
+@test("a chunked body that breaks off ends the response as broken")
 chunkedBodyCut()
   val a = Upstream("a")
   defer a.stop()

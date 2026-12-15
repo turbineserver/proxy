@@ -1,0 +1,388 @@
+module tests
+
+// Bodies passing through the proxy as they arrive: a request's reaching the upstream before its client
+// has sent the rest, framed as the client framed it; the limit, on the way and beforehand; the next
+// upstream tried with the body whole, and none tried once one has begun to take it; answers that come
+// before the body has ended; and bodies that break off, either way, never taken for the whole. Each
+// order of events is held by a channel: what the upstream has read says when the client sends more.
+import avin.io.{ChannelReader, IoError, TimedOut}
+import avin.net.{TcpListener, TcpServer, TcpStream}
+import avin.net.http
+import avin.net.http.{BodyReader, Client, Handler, Request, Response}
+import avin.threads.{Channel, spawn}
+import avin.time.{Duration, millis, seconds}
+import dev.turbineserver.proxy.ReverseProxy
+import dev.turbineserver.turbine.{Middleware, router}
+
+// How long a test waits for what it expects.
+val patience: Duration = seconds(10)
+
+// Reads `body` to its end, telling `seen` of each piece as it comes, then `<end>`, or `<broken>` where
+// it broke off; answers all of it.
+readTelling(body: BodyReader, seen: Channel[string]) -> string
+  var all = ""
+  while true
+    body.read(65536) match
+      Ok(piece) ->
+        if piece.length == 0
+          seen.send("<end>")
+          return all
+        val text = string.fromUtf8Lossy(piece)
+        all += text
+        seen.send(text)
+      Err(_) ->
+        seen.send("<broken>")
+        return all
+  fail("unreachable")
+
+// A handler reading bodies as they arrive: `/early` answers `422`, and `/early-empty` `204`, once the
+// first piece has come, the rest unread, streamed so that the server does not read it first; `/hold`
+// reads none of it until `gate` opens, then answers; `/echo` streams each piece back as it comes; and
+// any other path answers how the body was framed and then the body.
+collecting(seen: Channel[string], gate: Channel[unit]) -> Handler = r ->
+  val body = r.bodyReader()
+  r.path match
+    "/early" ->
+      seen.send(string.fromUtf8Lossy(body.read(65536).ok.get))
+      Response.stream(422, "text/plain", w -> _ = w.write("no more, thank you"))
+    "/early-empty" ->
+      seen.send(string.fromUtf8Lossy(body.read(65536).ok.get))
+      Response.stream(204, "text/plain", _ -> ())
+    "/hold" ->
+      seen.send("<held>")
+      _ = gate.receive(patience)
+      Response.stream(200, "text/plain", _ -> ())
+    "/echo" -> Response.stream(
+      200,
+      "text/plain",
+      w ->
+        var going = true
+        while going
+          body.read(65536) match
+            Ok(piece) ->
+              if piece.length == 0 then seen.send("<end>")
+              going = piece.length > 0 && w.write(piece).isOk
+            Err(_) ->
+              seen.send("<broken>")
+              going = false
+    )
+    _ ->
+      val framed = s"${r.header("Content-Length")} ${r.header("Transfer-Encoding")}"
+      Response.text(200, s"$framed ${readTelling(body, seen)}")
+
+// A running upstream answering by `collecting`, what it has read told through `seen`.
+class Collector()
+  val seen = Channel[string]()
+  val gate = Channel[unit](1)
+  val server: TcpServer = http.serve("127.0.0.1", 0, collecting(seen, gate), streamsBody = _ -> true).ok.get
+  val url: string = s"http://127.0.0.1:${server.port()}"
+
+  // The next thing it has seen, or `<nothing>`.
+  next() -> string = seen.receive(patience).getOrElse("<nothing>")
+
+  stop() = server.shutdown()
+
+// Sends a `POST` to `url` on a thread of its own, its body what `pieces` is sent, and tells `answer`
+// the status and text of what comes back, or `broken` where the request failed.
+sendFrom(url: string, length: Option[long], pieces: Channel[Result[Vector[byte], IoError]], answer: Channel[string]) =
+  _ = spawn(() ->
+    val request = Request("POST", url).withBody(ChannelReader(pieces), length)
+    answer.send(Client(keepAlive = false).send(request) match
+      Ok(r) -> s"${r.status} ${r.text}"
+      Err(_) -> "broken"))
+
+// A `POST` to `url` under way.
+class Sending(url: string, length: Option[long] = None)
+  val pieces = Channel[Result[Vector[byte], IoError]]()
+  val answer = Channel[string](1)
+  sendFrom(url, length, pieces, answer)
+
+  // Sends `text` as the next piece of the body; the empty one ends it.
+  send(text: string) = pieces.send(Ok(text.utf8.toVector))
+
+  // The status and text of the answer, `broken` where the request failed, or `none`.
+  outcome() -> string = answer.receive(patience).getOrElse("none")
+
+// An upstream that takes the connection, reads some of the request's body and closes it unanswered.
+class Quitter()
+  private val listener = TcpListener.bind("127.0.0.1", 0).ok.get
+  val url: string = s"http://127.0.0.1:${listener.port()}"
+
+  // Takes one request and closes its connection once `until` has been read of it.
+  quitAfter(until: string)
+    val l = listener
+    _ = spawn(() ->
+      val c = l.accept().ok.get
+      var got = ""
+      while !got.contains(until) do got += string.fromUtf8Lossy(c.read(4096).ok.get)
+      _ = c.close())
+
+  stop() = _ = listener.close()
+
+// A middleware telling `reasons` why a request failed.
+failuresTold(reasons: Channel[string]) -> Middleware = next -> request ->
+  request.onFailed((failure, response) ->
+    reasons.send(failure.reason)
+    response)
+  next(request)
+
+@test("a chunked body reaches the upstream piece by piece, the first before the client sends the second")
+chunkedUpload()
+  val up = Collector()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  val sending = Sending(front.url + "/api/x")
+  sending.send("first ")
+  assertEq(up.next(), "first ")
+  sending.send("second")
+  assertEq(up.next(), "second")
+  sending.send("")
+  assertEq(up.next(), "<end>")
+  assertEq(sending.outcome(), "200 None Some(chunked) first second")
+
+@test("a body of a given length reaches the upstream as it arrives, its `Content-Length` kept")
+sizedUpload()
+  val up = Collector()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  val sending = Sending(front.url + "/api/x", Some(12))
+  sending.send("first ")
+  assertEq(up.next(), "first ")
+  sending.send("second")
+  assertEq(sending.outcome(), "200 Some(12) None first second")
+
+@test("a request without a body is sent without one, and an empty chunked body as an empty chunked body")
+emptyBodies()
+  val up = Collector()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  assertEq(http.get(front.url + "/api/x").ok.get.text, "None None ")
+  assertEq(http.post(front.url + "/api/x", "", "text/plain").ok.get.text, "Some(0) None ")
+  val sending = Sending(front.url + "/api/x")
+  sending.send("")
+  assertEq(sending.outcome(), "200 None Some(chunked) ")
+
+@test("a large body arrives whole, chunked and of a given length")
+largeBodies()
+  val up = Collector()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  val piece = "0123456789abcdef".repeat(4096)
+  for length in [None, Some(long(64 * 65536))]
+    val sending = Sending(front.url + "/api/echo", length)
+    for _ in 0 ..< 64 do sending.send(piece)
+    if length.isEmpty then sending.send("")
+    assert(sending.outcome() == "200 " + piece.repeat(64), "the body came back changed")
+
+@test("an upstream that does not read holds the client back, the proxy not taking the body in meanwhile")
+heldBack()
+  val up = Collector()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  val size = 64 * 1024 * 1024
+  val c = TcpStream.connect("127.0.0.1", front.server.port()).ok.get
+  assert(c.write(s"POST /api/hold HTTP/1.1\r\nHost: h\r\nContent-Length: $size\r\n\r\n".utf8).isOk)
+  assertEq(up.next(), "<held>")
+  _ = c.setTimeout(millis(500))
+  assertEq(c.write("x".repeat(size).utf8).err.map(e -> e.kind), Some(TimedOut))
+  _ = c.close()
+  up.gate.send(())
+
+@test("a body of exactly `maxBodyBytes` is forwarded, chunked and of a given length")
+exactLimit()
+  val up = Collector()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api", maxBodyBytes = 4)))
+  defer front.stop()
+  assertEq(http.post(front.url + "/api/x", "four", "text/plain").ok.get.text, "Some(4) None four")
+  val sending = Sending(front.url + "/api/x")
+  sending.send("fo")
+  sending.send("ur")
+  sending.send("")
+  assertEq(sending.outcome(), "200 None Some(chunked) four")
+
+@test("a `Content-Length` over the limit is `413` at once, its body unsent and no upstream asked")
+declaredOverLimit()
+  val up = Collector()
+  defer up.stop()
+  val proxy = ReverseProxy([up.url], stripPrefix = "/api", maxBodyBytes = 4)
+  val front = Front(taggedApp(proxy).compile().ok.get)
+  defer front.stop()
+  val sending = Sending(front.url + "/api/x", Some(5))
+  assert(sending.outcome().startsWith("413 tagged 413"))
+  assertEq(up.seen.tryReceive(), None)
+  assertEq(proxy.available, [up.url])
+
+@test("a chunked body passing the limit on the way is `413`, the upstream's request broken off")
+chunkedOverLimit()
+  val up = Collector()
+  defer up.stop()
+  val proxy = ReverseProxy([up.url], stripPrefix = "/api", maxBodyBytes = 8)
+  val front = Front(taggedApp(proxy).compile().ok.get)
+  defer front.stop()
+  val sending = Sending(front.url + "/api/x")
+  sending.send("first")
+  assertEq(up.next(), "first")
+  sending.send("over")
+  assert(sending.outcome().startsWith("413 tagged 413"))
+  assertEq(up.next(), "<broken>")
+  assertEq(proxy.available, [up.url])
+
+@test("an upstream refusing the connection is passed over, the next one given the body whole")
+refusedWithBody()
+  val up = Collector()
+  defer up.stop()
+  val dead = closedUrl()
+  for length in [None, Some(long(12))]
+    val front = Front(apiTable(ReverseProxy([dead, closedUrl(), up.url], stripPrefix = "/api")))
+    defer front.stop()
+    val sending = Sending(front.url + "/api/x", length)
+    sending.send("first ")
+    assertEq(up.next(), "first ")
+    sending.send("second")
+    sending.send("")
+    assert(sending.outcome().endsWith(" first second"))
+    while up.next() != "<end>" do ()
+
+@test("a request whose body an upstream began to take is not sent to another, and is `502` at once")
+notRetried()
+  val quitter = Quitter()
+  defer quitter.stop()
+  val up = Collector()
+  defer up.stop()
+  val proxy = ReverseProxy([quitter.url, up.url], stripPrefix = "/api", cooldown = seconds(60))
+  val front = Front(taggedApp(proxy).compile().ok.get)
+  defer front.stop()
+  quitter.quitAfter("first")
+  if proxy.available.length != 2 then fail("both upstreams begin available")
+  // The upstreams take turns, so one of two requests begins with the quitter.
+  val one = Sending(front.url + "/api/x", Some(12))
+  one.send("first ")
+  val two = Sending(front.url + "/api/x", Some(12))
+  two.send("first ")
+  assertEq(up.next(), "first ")
+  // The one the quitter took is answered while its client still holds the rest of its body.
+  val failed = select
+    one.answer.receive() as Some(r) -> r
+    two.answer.receive() as Some(r) -> r
+    after patience -> fail("no answer came")
+  assert(failed.startsWith("502 tagged 502"), failed)
+  assertEq(proxy.available, [up.url])
+  assertEq(up.seen.tryReceive(), None)
+  one.send("second")
+  two.send("second")
+  assertEq(up.next(), "second")
+
+@test("an upstream's answer before the body has ended is passed on at once")
+earlyAnswer()
+  val up = Collector()
+  defer up.stop()
+  val proxy = ReverseProxy([up.url], stripPrefix = "/api")
+  val front = Front(apiTable(proxy))
+  defer front.stop()
+  for length in [None, Some(long(12))]
+    val refused = Sending(front.url + "/api/early", length)
+    refused.send("first ")
+    assertEq(refused.outcome(), "422 no more, thank you")
+    val empty = Sending(front.url + "/api/early-empty", length)
+    empty.send("first ")
+    assertEq(empty.outcome(), "204 ")
+  assertEq(proxy.available, [up.url])
+
+@test("a response streamed while the body is still being sent goes both ways at once")
+fullDuplex()
+  val up = Collector()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  val pieces = Channel[Result[Vector[byte], IoError]]()
+  pieces.send(Ok("ping".utf8.toVector))
+  val got = Client().stream(
+    Request("POST", front.url + "/api/echo").withBody(ChannelReader(pieces)),
+    r ->
+      val first = string.fromUtf8Lossy(r.body.read(64).ok.get)
+      pieces.send(Ok("pong".utf8.toVector))
+      val second = string.fromUtf8Lossy(r.body.read(64).ok.get)
+      pieces.send(Ok(Vector.empty[byte]()))
+      s"$first $second ${r.body.readAll().ok.get.length}"
+  )
+  assertEq(got, Ok("ping pong 0"))
+  assertEq(up.next(), "<end>")
+
+@test("a client gone in the middle of its body breaks the upstream's request off, the upstream not passed over")
+clientGone()
+  val up = Collector()
+  defer up.stop()
+  val proxy = ReverseProxy([up.url], stripPrefix = "/api", cooldown = seconds(60))
+  val front = Front(apiTable(proxy))
+  defer front.stop()
+  for framing in ["Content-Length: 12\r\n\r\nfirst ", "Transfer-Encoding: chunked\r\n\r\n6\r\nfirst \r\n"]
+    val c = TcpStream.connect("127.0.0.1", front.server.port()).ok.get
+    assert(c.write(s"POST /api/x HTTP/1.1\r\nHost: h\r\n$framing".utf8).isOk)
+    assertEq(up.next(), "first ")
+    _ = c.close()
+    assertEq(up.next(), "<broken>")
+  assertEq(proxy.available, [up.url])
+  assertEq(http.get(front.url + "/api/x").ok.get.status, 200)
+
+@test("a client that stalls in the middle of its body is `408` by the server's `readTimeout`")
+clientStalled()
+  val up = Collector()
+  defer up.stop()
+  val proxy = ReverseProxy([up.url], stripPrefix = "/api", timeout = millis(100))
+  val server = apiTable(proxy).serve("127.0.0.1", 0, readTimeout = millis(200)).ok.get
+  defer server.shutdown()
+  val sending = Sending(s"http://127.0.0.1:${server.port()}/api/x")
+  sending.send("first")
+  assertEq(up.next(), "first")
+  assert(sending.outcome().startsWith("408"))
+  assertEq(up.next(), "<broken>")
+  assertEq(proxy.available, [up.url])
+
+@test("a body passing the limit once the response has begun breaks both off")
+overLimitWhileAnswered()
+  val up = Collector()
+  defer up.stop()
+  val proxy = ReverseProxy([up.url], stripPrefix = "/api", maxBodyBytes = 8)
+  val front = Front(apiTable(proxy))
+  defer front.stop()
+  val pieces = Channel[Result[Vector[byte], IoError]]()
+  pieces.send(Ok("first".utf8.toVector))
+  val got = Client().stream(
+    Request("POST", front.url + "/api/echo").withBody(ChannelReader(pieces)),
+    r ->
+      val first = string.fromUtf8Lossy(r.body.read(64).ok.get)
+      pieces.send(Ok("over".utf8.toVector))
+      s"$first ${r.body.readAll().isErr}"
+  )
+  assertEq(got, Ok("first true"))
+  assertEq(up.next(), "<broken>")
+  assertEq(proxy.available, [up.url])
+
+@test("a response that breaks off ends the client's as broken, its failure observers told why")
+brokenResponseTold()
+  val a = Upstream("a")
+  defer a.stop()
+  val reasons = Channel[string]()
+  val proxy = ReverseProxy([a.url], stripPrefix = "/api")
+  val front = Front(router().use(failuresTold(reasons)).mount("/api", proxy.routes).compile().ok.get)
+  defer front.stop()
+  for name in ["broken", "sized"]
+    assert(http.get(front.url + "/api/" + name).isErr)
+    val reason = reasons.receive(patience).getOrElse("none")
+    assert(reason.startsWith("the upstream's response broke off: "), reason)
+
+@test("on a route that is not streamed the body the server read is forwarded, within the proxy's limit")
+bufferedRoute()
+  val up = Collector()
+  defer up.stop()
+  val proxy = ReverseProxy([up.url], maxBodyBytes = 4)
+  val front = Front(router().post("/x", proxy.handler).compile().ok.get)
+  defer front.stop()
+  assertEq(http.post(front.url + "/x", "four", "text/plain").ok.get.text, "Some(4) None four")
+  assertEq(http.post(front.url + "/x", "fives", "text/plain").ok.get.status, 413)

@@ -1,13 +1,18 @@
 module dev.turbineserver.proxy
 
 // Reverse proxying for turbine: a handler forwarding each request it is given to one of several
-// upstream HTTP servers and answering with what the upstream answers, its body streamed through as it
-// arrives. The upstreams take turns; one that cannot be reached is passed over for a while, and where
+// upstream HTTP servers and answering with what the upstream answers, the bodies of both streamed
+// through as they arrive. The upstreams take turns; one that cannot be reached is passed over for a while, and where
 // health checks are asked for, one failing its check is passed over until it passes again.
 
-import avin.io.{ConnectionRefused, IoError, TimedOut}
+import avin.io.{ChannelReader, ConnectionRefused, IoError, TimedOut}
 import avin.net.Url
-import avin.net.http.{Client, Handler, HttpError, Io, Request, Response, ServerRequest, StreamedBody, StreamedResponse}
+
+import avin.net.http.{
+  BodyReader, BodyWriter, Client, Handler, HttpError, Io, Request, Response, ServerRequest, StreamedBody,
+  StreamedResponse
+}
+
 import avin.threads.{Atomic, Channel, spawn}
 import avin.time.{Duration, monotonic, seconds}
 import dev.turbineserver.turbine.{errorResponse, router, Router, Service, StatusError}
@@ -32,14 +37,24 @@ data HealthCheck(path: string, interval: Duration, timeout: Duration = seconds(2
 // an address. The protocol is the one a trusted proxy reported, else `scheme`. The `Host` sent is the
 // upstream's own unless `preserveHost` asks for the client's.
 //
-// The request's body is read whole, within `maxBodyBytes`, before it is sent; a body over that is
-// answered `413`. The response's head is answered as the upstream sent it, its body passed on as it
-// arrives, so a stream of server-sent events flows through, and redirects are passed on rather than
-// followed. A body ending early, where the upstream gave its length, ends the connection to the client
-// early too.
+// The request's body is passed on as it arrives, at most a few pieces of 64 KiB held at once, with its
+// `Content-Length` where the client gave one and chunked otherwise. (On a route that is not streamed,
+// the server has read it whole before the proxy is asked.) One whose `Content-Length` is over
+// `maxBodyBytes` is answered `413` with no upstream asked, and one that passes it on the way is
+// answered `413` where no response has begun. Wherever a body breaks off, over the limit or the
+// client gone, the upstream's request is broken off too, so it never takes the part for the whole, and
+// the upstream is not passed over for it.
+//
+// The response's head is answered as the upstream sent it, its body passed on as it arrives, so a
+// stream of server-sent events flows through, and redirects are passed on rather than followed. An
+// upstream may answer before the request's body has ended: its answer is passed on at once, and the
+// rest of the body with it where the status is `2xx`. A response's body that breaks off, or a
+// request's that does once the response has begun, ends the response to the client as broken, by
+// `BodyWriter.abort`, so the client does not take the part for the whole either.
 //
 // An upstream refusing the connection is passed over for `cooldown`, and the request is sent to the
-// next one in turn; once every one has refused, or where none is left to try, it is answered `502`.
+// next one in turn, none of its body having gone; once every one has refused, or where none is left to
+// try, it is answered `502`. A request is never sent to another upstream after any other failure.
 // An upstream that does not answer within `timeout` of each read or write (`connectTimeout` for the
 // connection) is answered `504`, and one failing otherwise `502`, and each is passed over for
 // `cooldown`. These are `StatusError`s, rendered by the `errorFormat` in scope as every error of the
@@ -126,9 +141,22 @@ class ReverseProxy(
   forward(request: ServerRequest) -> Response
     if isWebSocket(request)
       return errorResponse(request, StatusError(501, "WebSocket upgrades are not forwarded"))
-    val body = readBody(request, maxBodyBytes) match
-      Ok(bytes) -> bytes
-      Err(error) -> return errorResponse(request, error)
+    // The server answers a streamed body over the reader's limit itself; one held whole is counted here.
+    val upload = Upload(
+      request.bodyReader(if request.bodyStreamed then maxBodyBytes else maxBodyBytes +| 1),
+      maxBodyBytes
+    )
+    val answer = if upload.length.exists(n -> n > maxBodyBytes) then Err(StatusError(413)) else sent(request, upload)
+    answer match
+      Ok(response) -> response
+      Err(error) ->
+        val unread = upload.isUnread
+        upload.close()
+        val response = errorResponse(request, error)
+        if unread then atOnce(response) else response
+
+  // Sends `request` with the body of `upload` to the upstreams in turn until one takes the connection.
+  private sent(request: ServerRequest, upload: Upload) -> Result[Response, StatusError]
     val (path, query) = pathAndQuery(request.target)
     val headers = forwardedHeaders(request, preserveHost, scheme)
     val tried = Buffer[Upstream]()
@@ -136,14 +164,15 @@ class ReverseProxy(
     while true
       val up = pick(tried.toVector) match
         Some(u) -> u
-        None -> return errorResponse(request, last)
+        None -> return Err(last)
       tried.addOne(up)
       val url = up.base + joinedPath(up.path, stripped(path, stripPrefix)) + query.map(q -> "?" + q).getOrElse("")
-      exchange(Outgoing(request.method, url, headers, body), request.method == "HEAD") match
-        Ok(response) -> return response
-        Err(e) ->
+      exchange(Outgoing(request.method, url, headers), upload, request.method == "HEAD") match
+        Ok(response) -> return Ok(response)
+        Err(OfBody(error)) -> return Err(error)
+        Err(OfUpstream(e)) ->
           up.failedUntil.store(monotonic().micros + cooldown.micros)
-          if !refused(e) then return errorResponse(request, statusOf(e))
+          if !refused(e) then return Err(statusOf(e))
           last = StatusError(502, "every upstream refused the connection")
     fail("unreachable")
 
@@ -157,34 +186,37 @@ class ReverseProxy(
       if u.availableAt(now) && !tried.exists(t -> t === u) then return Some(u)
     None
 
-  // Sends `outgoing` on a thread of its own and answers the response once its head has arrived, its
-  // body passed on as that thread reads it; or the error that came before the head.
-  private exchange(outgoing: Outgoing, head: bool) -> Result[Response, HttpError]
+  // Sends `outgoing` on a thread of its own, the body of `upload` passed to it as it arrives, and
+  // answers the response once its head has arrived, its body passed on as that thread reads it; or
+  // what came before the head: the upstream's failure, or the body's.
+  private exchange(outgoing: Outgoing, upload: Upload, head: bool) -> Result[Response, Fault]
     val heads = Channel[Result[Head, HttpError]](1)
-    val chunks = Channel[Vector[byte]](4)
-    val cancelled = Atomic(false)
+    val chunks = Channel[Result[Vector[byte], IoError]](4)
+    val gone = Channel[unit](1)
     val c = client
     val wait = timeout
     val connecting = connectTimeout
+    val pieces = upload.pieces
+    val length = upload.length
     _ = spawn(() ->
       val answered = Atomic(false)
-      val request = Request(
-        outgoing.method,
-        outgoing.url,
-        outgoing.headers,
-        outgoing.body.toArray(),
-        connectTimeout = connecting
-      )
+      val bare = Request(outgoing.method, outgoing.url, outgoing.headers, connectTimeout = connecting)
         .withTimeout(wait)
         .withoutDecoding()
-      val outcome = c.stream(request, r -> relay(r, heads, chunks, cancelled, answered, wait))
-      if outcome is Err(e) && !answered.load()
-        heads.send(Err(e))
-        chunks.close())
-    val h = heads.receive().getOrElse(Err(Io(IoError(ConnectionRefused, "connect to", "the upstream"))))?
+      val request = if length.exists(n -> n == 0) then bare else bare.withBody(ChannelReader(pieces), length)
+      val outcome = c.stream(request, r -> relay(r, heads, chunks, gone, answered, wait))
+      if outcome is Err(e) && !answered.load() then heads.send(Err(e)))
+    val h = upload.next(heads, if wait.isZero then seconds(30) else wait) match
+      Came(Ok(h)) -> h
+      Came(Err(e)) -> return Err(OfUpstream(e))
+      Cut(error) -> return Err(OfBody(error))
+      Over -> fail("unreachable")
     if head || h.status == 204 || h.status == 304 || h.status < 200
-      cancelled.store(true)
-      return Ok(Response(h.status, h.reason, h.headers, Array.empty[byte]()))
+      val unread = upload.isUnread
+      gone.close()
+      upload.close()
+      val response = Response(h.status, h.reason, h.headers, Array.empty[byte]())
+      return Ok(if unread then atOnce(response) else response)
     val kept = h.headers.filter(p -> !p.0.equalsIgnoreCase("Content-Length"))
     Ok(
       Response(
@@ -192,7 +224,7 @@ class ReverseProxy(
         h.reason,
         kept,
         Array.empty[byte](),
-        Some(StreamedBody(h.length, w -> pump(w, chunks, cancelled)))
+        Some(StreamedBody(h.length, w -> pump(w, upload, chunks, gone)))
       )
     )
 
@@ -219,21 +251,94 @@ private upstreamOf(text: string) -> Upstream
   val path = if u.path.endsWith("/") then u.path.slice(0, u.path.byteLength - 1) else u.path
   Upstream(text, base, path)
 
-// A request to send to an upstream: its method, URL, headers and body.
-private data Outgoing(method: string, url: string, headers: Vector[(string, string)], body: Vector[byte])
+// A request to send to an upstream: its method, URL and headers.
+private data Outgoing(method: string, url: string, headers: Vector[(string, string)])
+
+// Why a request has no response of an upstream's.
+private data Fault
+  // The upstream failed before it answered.
+  OfUpstream(error: HttpError)
+  // The client's body could not be read to its end, which is answered `error`.
+  OfBody(error: StatusError)
+
+// What an `Upload` waiting for a channel came to.
+private data Next[T]
+  // The channel gave `value`.
+  Came(value: T)
+  // The channel is closed and drained.
+  Over
+  // The body failed first, which is answered `error`.
+  Cut(error: StatusError)
+
+// How much of a body is read at once.
+private val PieceBytes = 65536
+
+// A request's body on its way from the client, read on the handler's thread, to the thread of
+// whichever upstream takes it, which reads `pieces` through a `ChannelReader`. At most the pieces the
+// channel holds and one more are held. An upstream refusing the connection has taken none of them, so
+// the next one is given the same channel. An empty piece ends the body; the channel closed before one
+// ends it as broken, so no upstream takes a part for the whole.
+private class Upload(private val source: BodyReader, private val limit: long)
+  val pieces = Channel[Result[Vector[byte], IoError]](2)
+  // The body's length where its headers give it.
+  val length: Option[long] = source.length
+  // A piece read and not yet in `pieces`.
+  private var held: Option[Vector[byte]] = None
+  private var count: long = 0
+  // Whether the body has been read to its end, or no more of it is to be read.
+  private var finished = source.length.exists(n -> n == 0)
+
+  // Whether the client may still be sending some of the body.
+  isUnread -> bool = !finished
+
+  // The next value of `from`, the body passed on while it is waited for. Where `patience` is more than
+  // zero and nothing of the body comes within it, the body is read all the same, which waits no longer
+  // than the server lets a client take and so ends a client that has stalled.
+  next[T](from: Channel[T], patience: Duration) -> Next[T]
+    while true
+      val reads = held.isEmpty && !finished
+      val failed = select
+        from.receive() as Some(value) -> return Came(value)
+        from.receive() as None -> return Over
+        pieces.send(Ok(held.get)) if held.isDefined ->
+          held = None
+          None
+        source.readable() if reads -> read()
+        after patience if reads && patience > Duration.Zero -> read()
+      if failed is Some(error) then return Cut(error)
+    fail("unreachable")
+
+  // Ends the body where it is: as broken, unless its end is in `pieces`.
+  close()
+    finished = true
+    pieces.close()
+
+  // Reads a piece of the body into `held`, or answers why there is none.
+  private read() -> Option[StatusError]
+    source.read(PieceBytes) match
+      Ok(piece) ->
+        count += long(piece.length)
+        if count > limit then return Some(StatusError(413))
+        held = Some(piece.toVector)
+        finished = piece.length == 0
+        None
+      Err(e) -> Some(
+        if e.kind == TimedOut then StatusError(408) else StatusError(400, "the request body could not be read")
+      )
 
 // A response's head as the upstream sent it, its hop-by-hop headers taken out, and its body's length
 // where the upstream gave one.
 private data Head(status: int, reason: string, headers: Vector[(string, string)], length: Option[long])
 
-// Hands the head of `r` over through `heads`, then its body, a piece at a time, through `chunks`,
-// until it ends, fails, or the client has gone (`cancelled`) or takes no piece within `wait`; closes
-// `chunks` once it is done.
+// Hands the head of `r` over through `heads`, then its body, a piece at a time, through `chunks`: an
+// empty piece once it has ended, or the error it failed with. It stops early once the client wants no
+// more (`gone` closed) or takes no piece within `wait`, zero for no limit, and closes `chunks` once it
+// is done.
 private relay(
     r: StreamedResponse,
     heads: Channel[Result[Head, HttpError]],
-    chunks: Channel[Vector[byte]],
-    cancelled: Atomic[bool],
+    chunks: Channel[Result[Vector[byte], IoError]],
+    gone: Channel[unit],
     answered: Atomic[bool],
     wait: Duration
 )
@@ -241,19 +346,48 @@ private relay(
   val length = if chunked then None else r.header("Content-Length").flatMap(v -> v.trim.toLongOption())
   heads.send(Ok(Head(r.status, r.reason, withoutHopByHop(r.headers), length)))
   answered.store(true)
-  while !cancelled.load()
-    r.body.read(65536) match
-      Ok(piece) ->
-        if piece.length == 0 then break
-        if !chunks.send(piece.toVector, wait) then break
-      Err(_) -> break
+  var going = true
+  while going
+    val piece = r.body.read(PieceBytes).map(p -> p.toVector)
+    val more = piece.ok.exists(p -> !p.isEmpty)
+    going = select
+      chunks.send(piece) -> more
+      gone.receive() -> false
+      after wait if wait > Duration.Zero -> false
   chunks.close()
 
-// Writes each piece of `chunks` to the client until it has gone, and receives the rest without writing
-// them, so the thread reading the upstream is never left waiting.
-private pump(w: avin.net.http.BodyWriter, chunks: Channel[Vector[byte]], cancelled: Atomic[bool])
-  for piece in chunks
-    if !cancelled.load() && w.write(piece.toArray()).isErr then cancelled.store(true)
+// Writes each piece of `chunks` to the client until the body ends or the client has gone, the rest of
+// the request's body passed on meanwhile. A body that breaks off, the upstream's or the request's,
+// ends the client's response as broken.
+private pump(w: BodyWriter, upload: Upload, chunks: Channel[Result[Vector[byte], IoError]], gone: Channel[unit])
+  var going = true
+  while going
+    going = upload.next(chunks, Duration.Zero) match
+      Came(Ok(piece)) -> !piece.isEmpty && w.write(piece.toArray()).isOk
+      Came(Err(e)) ->
+        w.abort(s"the upstream's response broke off: ${e.message}")
+        false
+      Over ->
+        w.abort("the client took nothing of the response in time")
+        false
+      Cut(error) ->
+        w.abort(s"the request's body broke off: ${error.detail}")
+        false
+  gone.close()
+  upload.close()
+
+// `response` as one the server sends at once. The server reads what is left of a short request body
+// before it sends a response held whole, which a client waiting for the answer before it sends more
+// would hold up, and sends a streamed one without.
+private atOnce(response: Response) -> Response
+  val bytes = response.body
+  Response(
+    response.status,
+    response.reason,
+    response.headers,
+    Array.empty[byte](),
+    Some(StreamedBody(Some(long(bytes.length)), w -> _ = w.write(bytes)))
+  )
 
 // Checks each of `all` with `check` through `c`.
 private checkUpstreams(c: Client, all: Vector[Upstream], check: HealthCheck)
@@ -266,24 +400,6 @@ private checkUpstreams(c: Client, all: Vector[Upstream], check: HealthCheck)
       Err(_) -> false
     u.checkedDown.store(!healthy)
     if healthy then u.failedUntil.store(0)
-
-// The request's body, read whole within `limit`: a body over it is `413`, and one that cannot be read
-// `400`.
-private readBody(request: ServerRequest, limit: long) -> Result[Vector[byte], StatusError]
-  val declared = request.header("Content-Length").flatMap(v -> v.trim.toLongOption())
-  if declared is Some(n) && n > limit then return Err(StatusError(413))
-  val reader = request.bodyReader(limit +| 1)
-  val all = Buffer[byte]()
-  while true
-    val piece = reader.read(65536) match
-      Ok(p) -> p
-      Err(_) -> return Err(
-        if long(all.length) > limit then StatusError(413) else StatusError(400, "the request body could not be read")
-      )
-    if piece.length == 0 then break
-    all.addAll(piece)
-    if long(all.length) > limit then return Err(StatusError(413))
-  Ok(all.toVector)
 
 // Whether `request` asks to upgrade to a WebSocket.
 private isWebSocket(request: ServerRequest) -> bool =

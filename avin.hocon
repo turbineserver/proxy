@@ -1,5 +1,5 @@
 package { name = "proxy", version = "0.0.1", description = "Reverse proxying for turbine: handlers forwarding requests to upstream servers" }
 
 dependencies {
-  turbine { git = "github.com/turbineserver/turbine", version = "0.0.11" }
+  turbine { git = "github.com/turbineserver/turbine", version = "0.0.16" }
 }
