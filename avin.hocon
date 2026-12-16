@@ -1,4 +1,4 @@
-package { name = "proxy", version = "0.0.3", avin = "0.0.61", description = "Reverse proxying for turbine: handlers forwarding requests to upstream servers" }
+package { name = "proxy", version = "0.0.3", avin = "0.0.64", description = "Reverse proxying for turbine: handlers forwarding requests to upstream servers" }
 
 dependencies {
   turbine { git = "github.com/turbineserver/turbine", version = "0.0.16" }

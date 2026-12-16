@@ -297,7 +297,8 @@ idleDefault()
 clientGoneBeforeSwitch()
   val up = ByHand(switching(), millis(500))
   defer up.stop()
-  val front = Front(apiTable(ReverseProxy([up.url], timeout = millis(300))))
+  // The default `timeout` of thirty seconds: the close is not waiting for it, `next` gives up in ten.
+  val front = Front(apiTable(ReverseProxy([up.url])))
   defer front.stop()
   val c = TcpStream.connect("127.0.0.1", front.server.port()).ok.get
   val request = "GET /api/x HTTP/1.1\r\nHost: h\r\nUpgrade: echo/2\r\nConnection: Upgrade\r\n"
@@ -307,6 +308,35 @@ clientGoneBeforeSwitch()
   sleep(millis(200))
   _ = c.close()
   assertEq(up.next(), "closed")
+
+@test("a client gone before its `101` is sent has the close at once, with `timeout` zero too")
+clientGoneBeforeSwitchNoTimeout()
+  val up = ByHand(switching(), millis(500))
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], timeout = Duration.Zero)))
+  defer front.stop()
+  val c = TcpStream.connect("127.0.0.1", front.server.port()).ok.get
+  val request = "GET /api/x HTTP/1.1\r\nHost: h\r\nUpgrade: echo/2\r\nConnection: Upgrade\r\n"
+    + "Expect: 100-continue\r\nContent-Length: 5\r\n\r\nhello"
+  assert(c.write(request.utf8).isOk)
+  sleep(millis(200))
+  _ = c.close()
+  assertEq(up.next(), "closed")
+
+@test("a taken upgrade does not have its upstream closed: the relay works after a pause and to the end")
+takenNotClosed()
+  val up = Upgrading()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  val (c, head) = upgradedTo(front, "/api/echo")
+  defer _ = c.close()
+  assert(head.startsWith("HTTP/1.1 101 "))
+  sleep(millis(300))
+  assert(c.write("late".utf8).isOk)
+  assertEq(readOf(c, 4), "late")
+  assert(c.shutdownOutput().isOk)
+  assertEq(restOf(c), "")
 
 @test("a large transfer goes through both ways at once, `maxBodyBytes` not applying once switched")
 largeTransfer()

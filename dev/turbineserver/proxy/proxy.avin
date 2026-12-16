@@ -75,7 +75,7 @@ data HealthCheck(path: string, interval: Duration, timeout: Duration = seconds(2
 // response is, its body read whole. One that cannot be reached, or answers a `101` that is no answer
 // to the request, is passed over and answered `502` or `504` as for any request, and an `Upgrade` that
 // names no protocol is `400`. Where the client is gone before the `101` reaches it, the upstream's
-// connection is closed once `timeout` has passed (thirty seconds where that is zero).
+// connection is closed at once.
 //
 // With `healthCheck`, the proxy is a `Service`: given to turbine's lifecycle, it checks every upstream
 // once as it starts and then every interval until it stops. Without one, its start and stop do nothing.
@@ -220,25 +220,10 @@ class ReverseProxy(
 
   // The `101` to answer the client with, the upstream's `response` to an upgrade to `protocol`: once the
   // server has sent it, the client's connection and the upstream's `stream` are relayed both ways. Where
-  // the server never sends it, the client gone first, `stream` is closed once `timeout` has passed.
+  // the server does not send it, the client gone first, `stream` is closed at once.
   private carried(protocol: string, response: Response, stream: ByteStream) -> Response
     val idle = upgradeIdleTimeout
-    // The stream goes to whichever takes it first from `held`: the server's thread once the `101` is
-    // sent, or the thread closing it once `patience` has passed without.
-    val held = Channel[ByteStream](1)
-    held.send(stream)
-    val begun = Channel[unit](1)
-    val patience = if timeout.isZero then seconds(30) else timeout
-    _ = spawn(() ->
-      _ = begun.receive(patience)
-      if held.receive(Duration.Zero) is Some(s) then _ = s.close())
-    var answer = Response.upgrade(
-      protocol,
-      u ->
-        if held.receive(Duration.Zero) is Some(s)
-          begun.close()
-          _ = u.relay(s, idle)
-    )
+    var answer = Response.upgrade(protocol, u -> _ = u.relay(stream, idle), () -> _ = stream.close())
     for (name, value) in withoutHopByHop(response.headers)
       answer = answer.withHeader(name, value)
     answer
