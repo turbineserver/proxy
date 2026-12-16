@@ -1,0 +1,331 @@
+module tests
+
+// Connections upgraded through the proxy: a WebSocket and a protocol of another name carried both
+// ways, the `101` passed on and the bytes the client sent after its request; an upstream declining and
+// its answer passed on; the headers forwarded with an upgrade; the upstreams taking turns and one down
+// or answering a bad `101`; each end finishing its sending in turn; the idle timeout; a client gone
+// before its `101`; and a large transfer each way, past the body limit.
+import avin.io.TimedOut
+import avin.net.{TcpListener, TcpStream}
+import avin.net.http
+import avin.net.http.{Handler, Request, Response, Text, Upgraded, WebSocket, webSocket}
+import avin.threads.{Channel, sleep, spawn}
+import avin.time.{Duration, millis, minutes, seconds}
+import dev.turbineserver.proxy.ReverseProxy
+
+// What `u` sends until it finishes: `ahead`, then the rest of its stream.
+heard(u: Upgraded) -> string = string.fromUtf8Lossy(u.ahead) + string.fromUtf8Lossy(
+  u.stream.readAll().getOrElse(
+    Array.empty[byte]()
+  )
+)
+
+// Sends `u` back everything it sends, `ahead` first, until it finishes, then finishes too.
+echo(u: Upgraded)
+  _ = u.stream.write(u.ahead)
+  loop
+    val piece = u.stream.read(65536).getOrElse(Array.empty[byte]())
+    if piece.isEmpty || !u.stream.write(piece).isOk then break
+  _ = u.stream.shutdownOutput()
+
+// The handler of an upstream that upgrades, telling `events` what became of its connections: `/ws` is a
+// WebSocket echoing every message; `/echo` an upgrade to `echo/2` sending back what it is sent;
+// `/count` one answering how many bytes it was sent once the client finishes; `/hello` one sending
+// `hello` and finishing, then telling what it heard; `/quiet` one sending nothing and telling once its
+// connection is closed; and `/refuse` a `426`.
+upgrading(events: Channel[string]) -> Handler = r -> r.path match
+  "/ws" -> webSocket(r, ws -> _ = ws.serve(m -> m match
+    Text(t) -> _ = ws.send(t)
+    _ -> ()))
+  "/echo" -> Response.upgrade("echo/2", u -> echo(u)).withHeader("X-Upstream", "yes")
+  "/count" -> Response.upgrade("echo/2", u -> _ = u.stream.write(s"got ${heard(u).byteLength}".utf8))
+  "/hello" -> Response.upgrade(
+    "echo/2",
+    u ->
+      _ = u.stream.write("hello".utf8)
+      _ = u.stream.shutdownOutput()
+      events.send(s"heard ${heard(u)}")
+  )
+  "/quiet" -> Response.upgrade(
+    "echo/2",
+    u ->
+      _ = heard(u)
+      events.send("closed")
+  )
+  "/refuse" -> Response.text(426, "upgrade elsewhere").withHeader("X-Why", "test")
+  _ -> Response.text(404, "none")
+
+// A running upgrading upstream, and what it tells.
+class Upgrading()
+  val events = Channel[string](16)
+  val server = http.serve("127.0.0.1", 0, upgrading(events)).ok.get
+  val url: string = s"http://127.0.0.1:${server.port()}"
+
+  // What it tells next, or `none` where it tells nothing within five seconds.
+  next() -> string = events.receive(seconds(5)).getOrElse("none")
+
+  stop() = server.shutdown()
+
+// An upstream speaking HTTP by hand: it takes one request, waits `delay`, answers `answer` and tells
+// `events` whether its connection was then closed (`closed`) or still open after five seconds (`open`).
+class ByHand(answer: string, delay: Duration = Duration.Zero)
+  val events = Channel[string](4)
+  private val listener = TcpListener.bind("127.0.0.1", 0).ok.get
+  val url: string = s"http://127.0.0.1:${listener.port()}"
+  private val l = listener
+  private val e = events
+  private val a = answer
+  private val d = delay
+  _ = spawn(() ->
+    val c = l.accept().ok.get
+    val head = headOf(c).toLower
+    val at = head.indexOf("content-length: ")
+    if at >= 0
+      val from = at + 16
+      _ = readOf(c, head.slice(from, head.indexOf("\r\n", from)).toIntOption().getOrElse(0))
+    sleep(d)
+    _ = c.write(a.utf8)
+    _ = c.setTimeout(seconds(5))
+    e.send(
+      c.read(4096) match
+        Ok(piece) -> if piece.isEmpty then "closed" else "sent"
+        Err(error) -> if error.kind == TimedOut then "open" else "closed"
+    )
+    _ = c.close())
+
+  next() -> string = events.receive(seconds(10)).getOrElse("none")
+
+  stop() = _ = listener.close()
+
+// A `101` to `echo/2` as an upstream would send it, `Connection` saying so where `connection`.
+switching(connection: bool = true) -> string =
+  "HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo/2\r\n" + (if connection then "Connection: Upgrade\r\n" else "")
+    + "\r\n"
+
+// The head read from `c`, up to and with its blank line, read a byte at a time so nothing after it is.
+headOf(c: TcpStream) -> string
+  var head = ""
+  while !head.endsWith("\r\n\r\n")
+    val b = c.read(1).getOrElse(Array.empty[byte]())
+    if b.isEmpty then return head
+    head += string.fromUtf8Lossy(b)
+  head
+
+// A connection to `front` that asked to upgrade `path` to `echo/2`, `after` sent right behind the
+// request, and the head of the answer.
+upgradedTo(front: Front, path: string, after: string = "") -> (TcpStream, string)
+  val c = TcpStream.connect("127.0.0.1", front.server.port()).ok.get
+  _ = c.setTimeout(seconds(5))
+  val request = s"GET $path HTTP/1.1\r\nHost: h\r\nUpgrade: echo/2\r\nConnection: Upgrade\r\n\r\n$after"
+  assert(c.write(request.utf8).isOk)
+  (c, headOf(c))
+
+// `n` bytes read from `c`, as text.
+readOf(c: TcpStream, n: int) -> string
+  var got = ""
+  while got.byteLength < n
+    val piece = c.read(n - got.byteLength).getOrElse(Array.empty[byte]())
+    if piece.isEmpty then return got
+    got += string.fromUtf8Lossy(piece)
+  got
+
+// Everything `c` sends until it finishes, as text.
+restOf(c: TcpStream) -> string = string.fromUtf8Lossy(c.readAll().getOrElse(Array.empty[byte]()))
+
+@test("a WebSocket is carried through to the upstream and back")
+webSocketEcho()
+  val up = Upgrading()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  val ws = WebSocket.connect(s"ws://127.0.0.1:${front.server.port()}/api/ws").ok.get
+  assert(ws.send("hello").isOk)
+  assertEq(ws.receive().ok.get, Text("hello"))
+  assert(ws.send("again").isOk)
+  assertEq(ws.receive().ok.get, Text("again"))
+  assert(ws.close().isOk)
+
+@test("an upgrade to another protocol is carried through, its `101` as the upstream sent it")
+otherProtocol()
+  val up = Upgrading()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  val (c, head) = upgradedTo(front, "/api/echo", "early ")
+  defer _ = c.close()
+  assert(head.startsWith("HTTP/1.1 101 "))
+  assert(head.contains("Upgrade: echo/2\r\n"))
+  assert(head.contains("X-Upstream: yes\r\n"))
+  assertEq(readOf(c, 6), "early ")
+  assert(c.write("ping".utf8).isOk)
+  assertEq(readOf(c, 4), "ping")
+
+@test("an upstream declining passes its answer on, and an upgrade is forwarded with its own headers")
+declined()
+  val up = Upgrading()
+  defer up.stop()
+  val a = Upstream("a")
+  defer a.stop()
+  val asked = [("Upgrade", "websocket"), ("Connection", "Upgrade, X-Secret"), ("X-Secret", "1"), ("X-Kept", "k")]
+  val refusing = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer refusing.stop()
+  val r = http.send(Request("GET", refusing.url + "/api/refuse", asked)).ok.get
+  assertEq(s"${r.status} ${r.text} ${r.header("X-Why")}", "426 upgrade elsewhere Some(test)")
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  val seen = http.send(Request("GET", front.url + "/api/headers", asked)).ok.get.text.split("\n")
+  assert(seen.contains("upgrade: websocket"))
+  assert(seen.contains("connection: Upgrade"))
+  assert(seen.contains("x-kept: k"))
+  assert(seen.contains("x-forwarded-for: 127.0.0.1"))
+  assert(!seen.exists(l -> l.startsWith("x-secret")))
+
+@test("an `Upgrade` without `Connection: Upgrade` is an ordinary request, its `Upgrade` not forwarded")
+notAnUpgrade()
+  val a = Upstream("a")
+  defer a.stop()
+  val front = Front(apiTable(ReverseProxy([a.url], stripPrefix = "/api")))
+  defer front.stop()
+  val seen = http.send(Request("GET", front.url + "/api/headers", [("Upgrade", "websocket")])).ok.get.text
+  assert(!seen.contains("upgrade"))
+
+@test("an `Upgrade` naming no protocol is `400`, no upstream asked")
+badProtocol()
+  val a = Upstream("a")
+  defer a.stop()
+  val proxy = ReverseProxy([a.url], stripPrefix = "/api")
+  val front = Front(apiTable(proxy))
+  defer front.stop()
+  val r = http.send(Request("GET", front.url + "/api/x", [("Upgrade", "not one"), ("Connection", "Upgrade")])).ok.get
+  assertEq(r.status, 400)
+  assertEq(proxy.available, [a.url])
+
+@test("upgrades take turns among the upstreams, one refusing the connection passed over")
+upgradeTurns()
+  val a = Upstream("a")
+  defer a.stop()
+  val b = Upstream("b")
+  defer b.stop()
+  val asked = [("Upgrade", "websocket"), ("Connection", "Upgrade")]
+  val front = Front(apiTable(ReverseProxy([a.url, b.url], stripPrefix = "/api")))
+  defer front.stop()
+  val names = (0 ..< 4).map(_ -> http.send(Request("GET", front.url + "/api/x", asked)).ok.get.text.split(" ")(0))
+  assertEq(names.sorted, ["a", "a", "b", "b"])
+  val passing = Front(apiTable(ReverseProxy([closedUrl(), a.url], stripPrefix = "/api")))
+  defer passing.stop()
+  for _ in 0 ..< 2
+    assertEq(http.send(Request("GET", passing.url + "/api/x", asked)).ok.get.text, "a GET /x\n")
+
+@test("an upstream down is `502`, as for any request")
+upgradeUpstreamDown()
+  val front = Front(apiTable(ReverseProxy([closedUrl()])))
+  defer front.stop()
+  val (c, head) = upgradedTo(front, "/api/echo")
+  defer _ = c.close()
+  assert(head.startsWith("HTTP/1.1 502 "))
+
+@test("a `101` without `Connection: Upgrade` is `502`, the upstream passed over and its connection closed")
+malformedSwitch()
+  val up = ByHand(switching(connection = false))
+  defer up.stop()
+  val proxy = ReverseProxy([up.url], cooldown = seconds(60))
+  val front = Front(apiTable(proxy))
+  defer front.stop()
+  val (c, head) = upgradedTo(front, "/api/echo")
+  defer _ = c.close()
+  assert(head.startsWith("HTTP/1.1 502 "))
+  assertEq(proxy.available, Vector.empty[string]())
+  assertEq(up.next(), "closed")
+
+@test("the client finishing its sending is passed on, and the upstream's answer still comes back")
+clientHalfClose()
+  val up = Upgrading()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  val (c, head) = upgradedTo(front, "/api/count")
+  defer _ = c.close()
+  assert(head.startsWith("HTTP/1.1 101 "))
+  assert(c.write("abc".utf8).isOk)
+  assert(c.shutdownOutput().isOk)
+  assertEq(restOf(c), "got 3")
+
+@test("the upstream finishing its sending is passed on, and the client's bytes still reach it")
+upstreamHalfClose()
+  val up = Upgrading()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api")))
+  defer front.stop()
+  val (c, head) = upgradedTo(front, "/api/hello")
+  defer _ = c.close()
+  assert(head.startsWith("HTTP/1.1 101 "))
+  assertEq(restOf(c), "hello")
+  assert(c.write("still here".utf8).isOk)
+  assert(c.shutdownOutput().isOk)
+  assertEq(up.next(), "heard still here")
+
+@test("an upgraded connection nothing moves on for `upgradeIdleTimeout` is closed at both ends")
+idleClosed()
+  val up = Upgrading()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api", upgradeIdleTimeout = millis(300))))
+  defer front.stop()
+  val (c, head) = upgradedTo(front, "/api/quiet")
+  defer _ = c.close()
+  assert(head.startsWith("HTTP/1.1 101 "))
+  assertEq(up.next(), "closed")
+  assertEq(restOf(c), "")
+
+@test("bytes moving keep an upgraded connection open past `upgradeIdleTimeout`")
+idleKeptOpen()
+  val up = Upgrading()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api", upgradeIdleTimeout = millis(300))))
+  defer front.stop()
+  val (c, _) = upgradedTo(front, "/api/echo")
+  defer _ = c.close()
+  for i in 0 ..< 6
+    sleep(millis(150))
+    assert(c.write(s"$i".utf8).isOk)
+    assertEq(readOf(c, 1), s"$i")
+
+@test("an upgrade's idle timeout is ten minutes unless given")
+idleDefault()
+  assertEq(ReverseProxy(["http://h"]).upgradeIdleTimeout, minutes(10))
+
+@test("a client gone before its `101` is sent has the upstream's connection closed")
+clientGoneBeforeSwitch()
+  val up = ByHand(switching(), millis(500))
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], timeout = millis(300))))
+  defer front.stop()
+  val c = TcpStream.connect("127.0.0.1", front.server.port()).ok.get
+  val request = "GET /api/x HTTP/1.1\r\nHost: h\r\nUpgrade: echo/2\r\nConnection: Upgrade\r\n"
+    + "Expect: 100-continue\r\nContent-Length: 5\r\n\r\nhello"
+  assert(c.write(request.utf8).isOk)
+  // The `100 Continue` left unread, closing resets the connection, so the `101` cannot be written.
+  sleep(millis(200))
+  _ = c.close()
+  assertEq(up.next(), "closed")
+
+@test("a large transfer goes through both ways at once, `maxBodyBytes` not applying once switched")
+largeTransfer()
+  val up = Upgrading()
+  defer up.stop()
+  val front = Front(apiTable(ReverseProxy([up.url], stripPrefix = "/api", maxBodyBytes = 1024)))
+  defer front.stop()
+  val (c, head) = upgradedTo(front, "/api/echo")
+  assert(head.startsWith("HTTP/1.1 101 "))
+  val text = "0123456789abcdef".repeat(1024 * 1024)
+  val (reader, writer) = c.split()
+  _ = spawn(() ->
+    _ = writer.write(text.utf8)
+    _ = writer.close())
+  val back = string.fromUtf8Lossy(reader.readAll().getOrElse(Array.empty[byte]()))
+  _ = reader.close()
+  assertEq(back.byteLength, text.byteLength)
+  assert(back == text)
+
+@test(should_trap: "a reverse proxy's limits are at least zero")
+idleTrap()
+  _ = ReverseProxy(["http://h"], upgradeIdleTimeout = millis(-1))

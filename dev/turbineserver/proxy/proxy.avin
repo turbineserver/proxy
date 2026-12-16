@@ -2,19 +2,21 @@ module dev.turbineserver.proxy
 
 // Reverse proxying for turbine: a handler forwarding each request it is given to one of several
 // upstream HTTP servers and answering with what the upstream answers, the bodies of both streamed
-// through as they arrive. The upstreams take turns; one that cannot be reached is passed over for a while, and where
-// health checks are asked for, one failing its check is passed over until it passes again.
+// through as they arrive, and a connection upgraded to another protocol, a WebSocket or any other,
+// carried through both ways. The upstreams take turns; one that cannot be reached is passed over for a
+// while, and where health checks are asked for, one failing its check is passed over until it passes
+// again.
 
 import avin.io.{ChannelReader, ConnectionRefused, IoError, TimedOut}
-import avin.net.Url
+import avin.net.{ByteStream, Url}
 
 import avin.net.http.{
-  BodyReader, BodyWriter, Client, Handler, HttpError, Io, Request, Response, ServerRequest, StreamedBody,
-  StreamedResponse
+  BodyReader, BodyWriter, Client, Declined, Handler, HttpError, Io, Request, Response, ServerRequest, StreamedBody,
+  StreamedResponse, Switched, Unsupported
 }
 
 import avin.threads.{Atomic, Channel, spawn}
-import avin.time.{Duration, monotonic, seconds}
+import avin.time.{Duration, minutes, monotonic, seconds}
 import dev.turbineserver.turbine.{errorResponse, router, Router, Service, StatusError}
 
 // An active health check: every `interval`, a `GET` of `path` on each upstream, answered within
@@ -58,7 +60,22 @@ data HealthCheck(path: string, interval: Duration, timeout: Duration = seconds(2
 // An upstream that does not answer within `timeout` of each read or write (`connectTimeout` for the
 // connection) is answered `504`, and one failing otherwise `502`, and each is passed over for
 // `cooldown`. These are `StatusError`s, rendered by the `errorFormat` in scope as every error of the
-// application is. A request to upgrade to a WebSocket is answered `501`.
+// application is.
+//
+// A request asking to upgrade its connection, by an `Upgrade` header that `Connection` names, is sent
+// to the next upstream in turn as any other, its `Upgrade` and `Connection: Upgrade` forwarded with it
+// and the other hop-by-hop headers left out; its body, where it has one, is read whole first, within
+// `maxBodyBytes`. An upstream that agrees with a `101` is answered to the client as it sent it, its
+// hop-by-hop headers but `Upgrade` and `Connection` left out, and once the `101` is sent the
+// connection is no longer HTTP's: its bytes are carried to the upstream and the upstream's back as they
+// come, each end's finishing its sending passed on to the other, until both have finished, either has
+// gone, nothing has moved either way for `upgradeIdleTimeout` (zero for no limit) or the server stops;
+// then both connections are closed. Neither `maxBodyBytes` nor `timeout` applies to what is carried.
+// An upstream answering anything but a `101` declines, and its answer is passed on as an ordinary
+// response is, its body read whole. One that cannot be reached, or answers a `101` that is no answer
+// to the request, is passed over and answered `502` or `504` as for any request, and an `Upgrade` that
+// names no protocol is `400`. Where the client is gone before the `101` reaches it, the upstream's
+// connection is closed once `timeout` has passed (thirty seconds where that is zero).
 //
 // With `healthCheck`, the proxy is a `Service`: given to turbine's lifecycle, it checks every upstream
 // once as it starts and then every interval until it stops. Without one, its start and stop do nothing.
@@ -74,12 +91,14 @@ class ReverseProxy(
     val healthCheck: Option[HealthCheck] = None,
     val maxBodyBytes: long = 104857600,
     val preserveHost: bool = false,
-    val scheme: string = "http"
+    val scheme: string = "http",
+    val upgradeIdleTimeout: Duration = minutes(10)
 ): Service
   if upstreams.isEmpty then fail("a reverse proxy with no upstream: it has at least one")
   if !stripPrefix.isEmpty && (!stripPrefix.startsWith("/") || stripPrefix.endsWith("/"))
     fail(s"a prefix to strip of `$stripPrefix`: it begins with `/` and does not end with one")
-  if timeout.isNegative || connectTimeout.isNegative || cooldown.isNegative || maxBodyBytes < 0
+  private val negative = timeout.isNegative || connectTimeout.isNegative || cooldown.isNegative
+  if negative || upgradeIdleTimeout.isNegative || maxBodyBytes < 0
     fail("a reverse proxy's limits are at least zero")
   private val targets: Vector[Upstream] = upstreams.map(upstreamOf)
   private val turn = Atomic(0)
@@ -139,8 +158,7 @@ class ReverseProxy(
 
   // The response to `request`, from an upstream or the error saying why there is none.
   forward(request: ServerRequest) -> Response
-    if isWebSocket(request)
-      return errorResponse(request, StatusError(501, "WebSocket upgrades are not forwarded"))
+    if asksUpgrade(request) then return upgraded(request)
     // The server answers a streamed body over the reader's limit itself; one held whole is counted here.
     val upload = Upload(
       request.bodyReader(if request.bodyStreamed then maxBodyBytes else maxBodyBytes +| 1),
@@ -157,8 +175,81 @@ class ReverseProxy(
 
   // Sends `request` with the body of `upload` to the upstreams in turn until one takes the connection.
   private sent(request: ServerRequest, upload: Upload) -> Result[Response, StatusError]
-    val (path, query) = pathAndQuery(request.target)
     val headers = forwardedHeaders(request, preserveHost, scheme)
+    throughUpstreams(request, url -> exchange(Outgoing(request.method, url, headers), upload, request.method == "HEAD"))
+
+  // The response to `request`, which asks to upgrade its connection: the upstream's `101`, carried on
+  // once it is sent, or its answer declining; or the error saying why there is none.
+  private upgraded(request: ServerRequest) -> Response
+    val answer = upgradeBody(request).flatMap(body ->
+      val headers = forwardedHeaders(request, preserveHost, scheme) ++ [
+        ("Upgrade", request.header("Upgrade").getOrElse("")),
+        ("Connection", "Upgrade")
+      ]
+      throughUpstreams(request, url -> switched(Outgoing(request.method, url, headers), body)))
+    answer match
+      Ok(response) -> response
+      // A body over the limit may be left unread, which a response held whole would wait for.
+      Err(error) -> atOnce(errorResponse(request, error))
+
+  // The body of `request`, which asks to upgrade its connection, read whole within `maxBodyBytes`.
+  private upgradeBody(request: ServerRequest) -> Result[Array[byte], StatusError]
+    // The server answers a streamed body over the reader's limit itself; one held whole is counted here.
+    val reader = request.bodyReader(if request.bodyStreamed then maxBodyBytes else maxBodyBytes +| 1)
+    if reader.length.exists(n -> n > maxBodyBytes) then return Err(StatusError(413))
+    val body = reader.readAll() match
+      Ok(bytes) -> bytes
+      Err(e) -> return Err(
+        if e.kind == TimedOut then StatusError(408) else StatusError(400, "the request body could not be read")
+      )
+    if long(body.length) > maxBodyBytes then Err(StatusError(413)) else Ok(body)
+
+  // Asks the upstream by `outgoing`, with `body`, to upgrade the connection, and answers its `101`, the
+  // connection carried on once the client has it, or its answer declining.
+  private switched(outgoing: Outgoing, body: Array[byte]) -> Result[Response, Fault]
+    val request = Request(outgoing.method, outgoing.url, outgoing.headers, body, connectTimeout = connectTimeout)
+      .withTimeout(timeout)
+      .withoutDecoding()
+    client.upgrade(request) match
+      Ok(Switched(protocol, response, stream)) -> Ok(carried(protocol, response, stream))
+      Ok(Declined(answer)) ->
+        val kept = withoutHopByHop(answer.headers).filter(p -> !p.0.equalsIgnoreCase("Content-Length"))
+        Ok(Response(answer.status, answer.reason, kept, answer.body))
+      Err(Unsupported(text)) -> Err(OfClient(StatusError(400, text)))
+      Err(e) -> Err(OfUpstream(e))
+
+  // The `101` to answer the client with, the upstream's `response` to an upgrade to `protocol`: once the
+  // server has sent it, the client's connection and the upstream's `stream` are relayed both ways. Where
+  // the server never sends it, the client gone first, `stream` is closed once `timeout` has passed.
+  private carried(protocol: string, response: Response, stream: ByteStream) -> Response
+    val idle = upgradeIdleTimeout
+    // The stream goes to whichever takes it first from `held`: the server's thread once the `101` is
+    // sent, or the thread closing it once `patience` has passed without.
+    val held = Channel[ByteStream](1)
+    held.send(stream)
+    val begun = Channel[unit](1)
+    val patience = if timeout.isZero then seconds(30) else timeout
+    _ = spawn(() ->
+      _ = begun.receive(patience)
+      if held.receive(Duration.Zero) is Some(s) then _ = s.close())
+    var answer = Response.upgrade(
+      protocol,
+      u ->
+        if held.receive(Duration.Zero) is Some(s)
+          begun.close()
+          _ = u.relay(s, idle)
+    )
+    for (name, value) in withoutHopByHop(response.headers)
+      answer = answer.withHeader(name, value)
+    answer
+
+  // Sends `request` by `attempt`, given the URL to send it to, to the upstreams in turn until one takes
+  // the connection.
+  private throughUpstreams(
+      request: ServerRequest,
+      attempt: (string) -> Result[Response, Fault]
+  ) -> Result[Response, StatusError]
+    val (path, query) = pathAndQuery(request.target)
     val tried = Buffer[Upstream]()
     var last = StatusError(502, "no upstream is available")
     while true
@@ -167,9 +258,9 @@ class ReverseProxy(
         None -> return Err(last)
       tried.addOne(up)
       val url = up.base + joinedPath(up.path, stripped(path, stripPrefix)) + query.map(q -> "?" + q).getOrElse("")
-      exchange(Outgoing(request.method, url, headers), upload, request.method == "HEAD") match
+      attempt(url) match
         Ok(response) -> return Ok(response)
-        Err(OfBody(error)) -> return Err(error)
+        Err(OfClient(error)) -> return Err(error)
         Err(OfUpstream(e)) ->
           up.failedUntil.store(monotonic().micros + cooldown.micros)
           if !refused(e) then return Err(statusOf(e))
@@ -209,7 +300,7 @@ class ReverseProxy(
     val h = upload.next(heads, if wait.isZero then seconds(30) else wait) match
       Came(Ok(h)) -> h
       Came(Err(e)) -> return Err(OfUpstream(e))
-      Cut(error) -> return Err(OfBody(error))
+      Cut(error) -> return Err(OfClient(error))
       Over -> fail("unreachable")
     if head || h.status == 204 || h.status == 304 || h.status < 200
       val unread = upload.isUnread
@@ -258,8 +349,9 @@ private data Outgoing(method: string, url: string, headers: Vector[(string, stri
 private data Fault
   // The upstream failed before it answered.
   OfUpstream(error: HttpError)
-  // The client's body could not be read to its end, which is answered `error`.
-  OfBody(error: StatusError)
+  // The client's request could not be sent, its body not read to its end or its `Upgrade` naming no
+  // protocol, which is answered `error`.
+  OfClient(error: StatusError)
 
 // What an `Upload` waiting for a channel came to.
 private data Next[T]
@@ -401,9 +493,11 @@ private checkUpstreams(c: Client, all: Vector[Upstream], check: HealthCheck)
     u.checkedDown.store(!healthy)
     if healthy then u.failedUntil.store(0)
 
-// Whether `request` asks to upgrade to a WebSocket.
-private isWebSocket(request: ServerRequest) -> bool =
-  request.header("Upgrade").exists(u -> u.split(",").exists(w -> w.trim.equalsIgnoreCase("websocket")))
+// Whether `request` asks to upgrade its connection: in HTTP/1.1, by an `Upgrade` header that its
+// `Connection` names. One without that `Connection` is an ordinary request, its `Upgrade` not forwarded.
+private asksUpgrade(request: ServerRequest) -> bool =
+  request.version == "HTTP/1.1" && request.header("Upgrade").isDefined && request.headers.exists(h ->
+    h.0.equalsIgnoreCase("Connection") && h.1.split(",").exists(w -> w.trim.equalsIgnoreCase("upgrade")))
 
 // Whether `e` is a refused connection, so nothing reached the upstream.
 private refused(e: HttpError) -> bool = e is Io(IoError(ConnectionRefused, _, _))

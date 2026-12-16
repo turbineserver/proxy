@@ -3,8 +3,8 @@ module tests
 // The proxy between real servers: what it forwards and what it leaves out, the forwarding headers with
 // and without a trusted proxy before it, the upstreams taking turns, one refusing passed over and the
 // next tried, the `502` and `504` in the application's error format, a body streamed through as it
-// comes, redirects passed on, `HEAD` and `204`, the body limit, WebSocket upgrades refused, health
-// checks, and the settings that trap.
+// comes, redirects passed on, `HEAD` and `204`, the body limit, health checks, and the settings that
+// trap.
 import avin.net.http
 import avin.net.http.{Client, Request, Response}
 import avin.threads.sleep
@@ -233,15 +233,6 @@ bodyLimit()
   defer front.stop()
   assertEq(http.post(front.url + "/api/x", "four", "text/plain").ok.get.text, "a POST /x\nfour")
   assertEq(http.post(front.url + "/api/x", "fives", "text/plain").ok.get.status, 413)
-
-@test("a request to upgrade to a WebSocket is `501`")
-webSocketRefused()
-  val a = Upstream("a")
-  defer a.stop()
-  val client = TestClient.served(apiTable(ReverseProxy([a.url])))
-  defer client.close()
-  val r = client.request("GET", "/api/socket").header("Upgrade", "websocket").header("Connection", "Upgrade").send()
-  assertEq(r.status, 501)
 
 @test("health checks pass over an upstream failing its check until it passes again")
 healthChecks()
