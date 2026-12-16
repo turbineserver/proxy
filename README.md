@@ -8,7 +8,7 @@ a while, and health checks, where asked for, pass over one failing its check unt
 
 ```hocon
 dependencies {
-  proxy { git = "github.com/turbineserver/proxy", version = "0.0.3" }
+  proxy { git = "github.com/turbineserver/proxy", version = "0.0.4" }
 }
 ```
 
@@ -95,8 +95,8 @@ its `Upgrade` not forwarded.
   `Connection: Upgrade`, or naming a protocol the client did not ask for) is `502`, and the upstream
   passed over for `cooldown`. An `Upgrade` naming no protocol is `400`.
 
-A client that leaves before its `101` reaches it never takes the connection: the upstream's is closed
-at once.
+A client that leaves before its `101` reaches it never takes the connection: the upstream's is closed at
+once.
 
 ## When a body breaks off
 
