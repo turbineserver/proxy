@@ -8,7 +8,7 @@ a while, and health checks, where asked for, pass over one failing its check unt
 
 ```hocon
 dependencies {
-  proxy { git = "github.com/turbineserver/proxy", version = "0.0.2" }
+  proxy { git = "github.com/turbineserver/proxy", version = "0.0.3" }
 }
 ```
 
